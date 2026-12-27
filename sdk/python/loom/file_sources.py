@@ -32,6 +32,7 @@ from loom.file_intent import _COMMAND, Sentence, command_text, sentences
 from loom.file_limits import limit_checks
 from loom.file_links import Link
 from loom.file_omissions import can_omit, omission_paths, omission_sites
+from loom.file_operations import Operation, can_pair_operations, operation_paths, operation_sites
 from loom.file_options import OptionProof, can_follow, go_loader, option_paths, option_routes
 from loom.file_ordering import OrderSite, observed_tie, order_operands, order_request, reports_tie
 from loom.file_query_values import query_request, query_sites
@@ -639,6 +640,7 @@ def _can_use_local(query: str, paths: tuple[str, ...], catalog: FileCatalog) -> 
         _can_use_single(query, paths, catalog)
         or delegated_error(catalog, query) is not None
         or bool(validation_paths(catalog, query))
+        or can_pair_operations(catalog, query)
         or can_follow(catalog, query)
         or can_trace(catalog, query, paths)
         or can_retry(catalog, query, paths)
@@ -926,6 +928,7 @@ def source_catalog(
         _traces=MappingProxyType(java_routes(catalog, java, _digest)),
         _fallbacks=java_fallbacks(catalog, java, _digest),
         _walks=MappingProxyType(walks(catalog, scripts)),
+        _operations=operation_sites(catalog, go, _terms),
         _options=MappingProxyType(option_routes(catalog, go, _digest)),
         _headers=MappingProxyType(header_sites(catalog, scripts, go, _digest)),
         _stages=MappingProxyType(stage_links(catalog, rust, _digest)),
@@ -1152,6 +1155,7 @@ class SourceCatalog:
     _diagnostics: Mapping[bytes, tuple[str, str] | None] = field(repr=False)
     _delegated: Mapping[Link, Evidence] = field(repr=False)
     _walks: Mapping[bytes, str] = field(repr=False)
+    _operations: tuple[Operation, ...] = field(repr=False)
     _options: Mapping[bytes, OptionProof] = field(repr=False)
     _headers: Mapping[bytes, HeaderSite] = field(repr=False)
     _traces: Mapping[tuple[str, str, str], Route] = field(repr=False)
@@ -1469,6 +1473,8 @@ class SourceCatalog:
             return self._checked_limit(query, limit)
         if self._delegated and (handoff := delegated_error(self.catalog, query)):
             return handoff.paths(self._delegated, _digest)
+        if self._operations and (pair := operation_paths(query, self._operations, _terms)):
+            return pair
         if self._queries and (lookup := query_request(query, self.catalog)):
             path = self._queries.get(_digest(lookup))
             return _locations(query, (path,)) if path else ()
