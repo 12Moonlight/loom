@@ -23672,6 +23672,29 @@ land. ClickHouse-only reads and writes those tables in ClickHouse as before.
      `tests/unit/test_issue_event_fields_option.py` check N's side; the mixed-version gate
      does not check this rule.
 
+963. **Per-repository settings on the registry row** (`480_code_repo_entry_settings.sql`
+     for ClickHouse, `184_code_repo_entry_settings.sql` for the Postgres head; the op
+     `code.repo.update`). The columns `org_readable`, `git_extra_branches`,
+     `git_fetch_pr_heads` and `trunk` of `loom.code_repos` are additive: N-1 reads the
+     table by column name, ignores them and copies a row whole, so it keeps what N wrote.
+     N-1 reads every entry as not org-readable (narrower, never wider), and fetches no
+     further branch and every entry's pull-request heads. N-1 does not read a `trunk`
+     mark, so on N-1 a repository added from the page whose marked trunk stands beside a
+     `main` or `master` entry takes that entry as its trunk, and a branch registered after
+     it reads that entry's readers there. The new parameters of
+     `code.repo.add` and `code.repo.add_branch` are named in N-1's `ignored_args`, and N-1
+     has no `code.repo.update`: an SDK of N calling it on N-1 gets an unknown operation.
+     Under the Postgres authority an add on N-1 that takes the namespace of a removed
+     repository writes the columns N-1 names alone and would keep the removed one's values
+     of these four, `org_readable` among them. So N stores a value other than the default
+     in them only once every live process runs the migration
+     (`CODE_REPO_SETTINGS_MIGRATION`): until then an add, a branch add and an update that
+     would are refused, 503 `rollout_incomplete`, and nothing is written. An add that
+     names none of them asks nothing of the fleet; a branch add asks where the index it is
+     added from holds `git_extra_branches` or `git_fetch_pr_heads` off. After a rollback
+     the columns and their values stay, so there an add on N-1 over a repository that was
+     removed with such values keeps them. The mixed-version gate does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)
