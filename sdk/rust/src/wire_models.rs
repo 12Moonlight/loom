@@ -35529,6 +35529,12 @@ pub struct CodeSearchInput {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present_value"
     )]
+    pub allow_source_pick: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
     pub expand: Option<bool>,
     #[serde(
         default,
@@ -35697,6 +35703,7 @@ impl CodeSearchInput {
             cursor: None,
             exclude_unit_ids: None,
             rerank: None,
+            allow_source_pick: None,
             expand: None,
             annotate: None,
             bodies: None,
@@ -35812,6 +35819,10 @@ impl CodeSearchInput {
     }
     pub fn rerank(mut self, rerank: impl Into<String>) -> Self {
         self.rerank = Some(rerank.into());
+        self
+    }
+    pub fn allow_source_pick(mut self, allow_source_pick: bool) -> Self {
+        self.allow_source_pick = Some(allow_source_pick);
         self
     }
     pub fn expand(mut self, expand: bool) -> Self {
