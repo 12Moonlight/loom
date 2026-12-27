@@ -4817,6 +4817,7 @@ a36283df6933	DELETE FROM loom.document_open_marks WHERE ((org = {org:String} AND
 a36d81353c4b	SELECT concat(?, toString(c.session_id), ?, toString(c.chunk_index)) AS memory_key, ? AS memory_type, substring(c.content, ?, ?) AS content_excerpt, c.content AS content_full, c.namespace AS namespace
 a3897d238286	SELECT * EXCEPT (distance) FROM ( SELECT e.memory_key AS memory_key, e.memory_type AS memory_type, e.content_excerpt AS content_excerpt, cosineDistance(e.embedding, {qv:Array(Float32)}) AS distance, ?
 a38d82589b49	SELECT count() AS parts FROM system.parts WHERE active
+a3930ebcb533	SELECT org, toString(memory_id) AS memory_id, namespace, agent, user_id, session_id, memory_key, version, content_sha256, tags, redacted_at, expires_at, source_trace, memory_type, input_namespaces, la
 a39544c80c54	SELECT memory_key, toString(memory_id) AS id, version, memory_type, toString(status) AS status, source_class, agent, user_id, session_id, actor, updated_at, sensitivity, org, namespace, redacted_at FR
 a3978bcd5c58	SELECT toInt64(?) AS units, scope_type, if(scope_type = ?, concat(?, JSONExtractRaw(scope_value, ?), ?, JSONExtractRaw(scope_value, ?), ?, if(JSONHas(scope_value, ?), JSONExtractRaw(scope_value, ?), ?
 a3ab6370f985	SELECT cid, count() AS n, avgForEach(arrayMap(x -> x / if(norm > ?, norm, ?), v)) AS mean FROM (SELECT cid, CAST(embedding AS Array(Float32)) AS v, L2Norm(v) AS norm FROM loom.chunk_ivf WHERE org = {o
@@ -5482,6 +5483,7 @@ ba3ee3e85fa9	SELECT DISTINCT namespace, key FROM loom.speaker_erasure_items FINA
 ba402b8e5d4d	SELECT e.memory_key AS memory_key, e.memory_type AS memory_type, e.content_excerpt AS content_excerpt, e.status AS status, e.version AS version, e.content_sha256 AS content_sha256, cosineDistance(e.em
 ba4e99216d10	INSERT INTO loom.decision_sources (org, namespace, agent, user_id, session_id, memory_key, doc_namespace, source_uri, memory_id, source_name, doc_user_id, section, doc_revision, origin, item_type, ite
 ba538282a2e0	SELECT count() AS n FROM loom.conversation_threads WHERE org = {org:String} AND namespace IN {ns:Array(String)} AND tombstoned_at <= {cut:DateTime}
+ba6145846271	SELECT count() AS n FROM loom.memory FINAL WHERE org = {org:String} AND namespace = {shadow:String} AND tombstoned_at IS NULL AND arrayExists(e -> startsWith(e, {person:String}) AND endsWith(e, {kept:
 ba6743f0e539	SELECT memory_id, memory_key, memory_type, confidence, version, created_at, expires_at, on_expire, tombstoned_at, valid_at, pinned, pinned_by, status, evidence_count, recall_count, last_recalled_at, t
 ba6dd6ced595	SELECT toString(evidence_id) AS eid, session_id, said, actor, toString(observed_at) AS observed, content, matched, source_class FROM ( WITH splitByNonAlpha(content_lc) AS words, length(arrayFilter(t -
 ba744b9f7131	SELECT count() AS n FROM loom.memory FINAL WHERE org = {org:String} AND ((namespace = {ls_t0:String}) AND empty(reach_removed)) AND status != ? AND tombstoned_at IS NULL AND memory_id IN ( SELECT memo
