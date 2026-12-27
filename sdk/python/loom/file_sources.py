@@ -501,8 +501,63 @@ _OBSERVES = re.compile(
 )
 
 
-def _limit_roles(query: str) -> tuple[str, str, str, str] | None:
+_INPUT_REPORT = re.compile(
+    r"(?:I(?:'m| am)|We(?:'re| are)) ([a-z]+ing) ((?:an?|the) [a-z ]+) "
+    rf"(?:using|with) {_LIMIT_NAME}"
+)
+_EVENT_TRACE = re.compile(
+    r"(?:Starting )?(?:when|When) (the [a-z ]+? (?:encounters|sees|receives) "
+    r"(?:an?|the) (?P<received>[a-z ]+?)) "
+    r"(?:during the ([a-z]+)|while ([a-z]+ing)), "
+    r"(?:walk me through|take me|follow it|trace it) to "
+    r"(the (?:[a-z]+ )?check that) (?:throws|fails)"
+)
+_APPLIES = re.compile(rf"(?:Why|How) does {_BOUND} (?:still )?(?:apply|trigger)")
+
+
+class _LimitRoles(NamedTuple):
+    name: str
+    limit: str
+    detail: str
+    trace: str
+    received: str = ""
+
+
+def _reported_limit(parts: tuple[Sentence, ...]) -> _LimitRoles | None:
+    """Keep the operation, event and limit together when each has its own sentence."""
+    report, event, question = parts
+    source = _INPUT_REPORT.fullmatch(report.text)
+    trace = _EVENT_TRACE.fullmatch(event.action)
+    limit = _APPLIES.fullmatch(question.text)
+    if report.asked or not source or not trace or not limit:
+        return None
+    name = source["name"]
+    action = tuple(_terms(source[1], keep_common=True))
+    step = trace[3] or trace[4]
+    if (
+        not action
+        or action != tuple(_terms(step, keep_common=True))
+        or action != tuple(_terms(name, keep_common=True))[:1]
+    ):
+        return None
+    return _LimitRoles(
+        name,
+        limit["limit"],
+        "on " + source[2],
+        f"{trace[1]} during the {step} to {trace[5]}",
+        trace["received"],
+    )
+
+
+def _limit_roles(query: str) -> _LimitRoles | None:
     parts = sentences(query)
+    if len(parts) == 3:
+        result = _reported_limit(parts)
+        return (
+            result
+            if result and not _SKIP.intersection(re.findall("[a-z]+", " ".join(result).lower()))
+            else None
+        )
     if len(parts) not in (1, 2):
         return None
     request, trace = parts[0].text, ""
@@ -519,10 +574,10 @@ def _limit_roles(query: str) -> tuple[str, str, str, str] | None:
     if _SKIP.intersection(re.findall("[a-z]+", (request + " " + trace).lower())):
         return None
     if single := _LIMIT.fullmatch(request):
-        return single["name"], single["limit"], single["detail"], trace
+        return _LimitRoles(single["name"], single["limit"], single["detail"], trace)
     # With the input first, we need a separate trace to identify the owner.
     if trace and (cause := _TRIGGER.fullmatch(request) or _TRIGGERED.fullmatch(request)):
-        return cause["name"], cause["limit"], "on " + cause["detail"], trace
+        return _LimitRoles(cause["name"], cause["limit"], "on " + cause["detail"], trace)
     return None
 
 
@@ -568,11 +623,29 @@ def _limit_argument(detail: str, trace: str, bound: tuple[bytes, ...]) -> tuple[
     return tokens if tokens and _trace_agrees(trace, tokens) else ()
 
 
+_OPENING = {
+    "opening parenthesis": "(",
+    "opening brace": "{",
+    "opening bracket": "[",
+    "opening square bracket": "[",
+}
+
+
+def _observed_input(argument: tuple[bytes, ...], received: str) -> tuple[bytes, ...]:
+    words = tuple(_terms(received, keep_common=True))
+    if words and words == argument[-len(words) :]:
+        return argument
+    # A different input needs a proved conversion in the same dispatch.
+    if argument and (symbol := _OPENING.get(received)):
+        return (*argument, _digest("case " + symbol))
+    return ()
+
+
 def _limit_request(catalog: FileCatalog, query: str) -> _Limit | None:
     """One named operation, a specific limit and a qualified choice of owner."""
     if not (roles := _limit_roles(query)):
         return None
-    name, limit, detail, trace = roles
+    name, limit, detail, trace, received = roles
     rows = catalog._owners.get(name, ())
     paths = {d.path for d in rows}
     if (
@@ -607,6 +680,8 @@ def _limit_request(catalog: FileCatalog, query: str) -> _Limit | None:
     ):
         return None
     argument = _limit_argument(detail, trace, bound) if trace else ()
+    if received:
+        argument = _observed_input(argument, received)
     if trace and not argument:
         return None
     if event := _OBSERVES.search(query):
@@ -896,11 +971,13 @@ _LimitIndex = Mapping[tuple[str, str, tuple[bytes, ...]], frozenset[tuple[bytes,
 
 def _limit_terms(catalog: FileCatalog, sources: Mapping[str, str]) -> _LimitIndex:
     limits: dict[tuple[str, str, tuple[bytes, ...]], set[tuple[bytes, ...]]] = defaultdict(set)
-    for name, path, bound, argument in limit_checks(catalog, sources):
+    for name, path, bound, argument, symbol in limit_checks(catalog, sources):
         args = limits[name, path, tuple(_terms(bound, keep_common=True))]
         if tokens := tuple(_terms(argument.rsplit(".", 1)[-1], keep_common=True)):
-            args.add(tokens)
-            args.add(tokens[-1:])
+            for value in (tokens, tokens[-1:]):
+                args.add(value)
+                if symbol:
+                    args.add((*value, _digest("case " + symbol)))
     return MappingProxyType({k: frozenset(v) for k, v in limits.items()})
 
 
