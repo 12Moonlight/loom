@@ -1787,6 +1787,48 @@ the link between them. A decision whose rows live in a mirror resolves nothing, 
 that names one is left out with no count. When the decisions cannot be read, their links
 are dropped and `degraded` names `knowledge: decisions_unread`.
 
+**The chain.** `memory.chain` reads the lineage links after its walk over memory edges
+(`decision_history.chain_ends`, `server/memory/app/chain.py`). It starts from each node
+the walk shows that holds the extractor's mined decision, at that node's hop, once the
+start resolves for the reader through `decision_ends` as a link end does: a decision row
+of another writer holds no lineage, and costs no link read. It follows `restates`,
+`revises` and `supersedes` breadth first up to the request's depth: `why` out of a node,
+toward the decision or version said earlier, `impact` into it, toward the one said later,
+and `both` each. The seed is followed on each side asked, and any other start on the side
+the walk placed it alone: a decision that revises one the seed rests on does not rest on
+the seed. A `supersedes` link joins two versions, never the decision, so on the why side
+the decision's current version (its active record) is a node one hop past it, with no
+edge between them, from which the versions said before it follow. The current version is
+placed, and takes its room, only with the first version it replaces: alone it would
+repeat its decision. Every link is kept as a links read keeps it
+(`item_links_read.node_links` over the scope a links read of the request's namespace
+reads, its fan-out included): the reader reads the decision that owns it, and its other
+end resolves through `decision_ends`. A decision or version the reader cannot read is no
+node, no edge and no count, so `not_shown` counts the walk's keys alone. Each end is a
+node keyed by namespace, key and version: a decision of another scope serves its live
+rows there, read and labelled as the walk's rows are, and names its `namespace`; a
+version serves the decision's mined row with that version's outcome as its text, and
+names its `version_id`. A link's sentence names a decision end by its mined row, which
+holds the link, not by a newer row of another writer at the key. A version's outcome
+passes the checks `memory.history` applies to its statement: the versions are read again,
+without their sources (`decision_versions_read.versions`), with the key's current life
+(`past_time.served_lives`: the head check and the erasure fence, read in the caller's
+scope as `history_guard` reads them, the head's `created_at`, and whether a version of
+the key is `high`). A version the history does not list (its key hidden, written before
+the key's current life began, or not read again) serves no text and no said time. One it
+lists serves no text where the key is `high` in any version (the history audits each
+statement it serves of such a key, and the chain audits no read), the refusal policy
+matches its statement or outcome (a deletion's or an erasure's content refusal) or an
+expiry anonymized it (its memory versions at or below the key's newest anonymized one). A
+version with no text has a sentence that quotes none. The walk's nodes count against
+`MAX_CHAIN_NODES` (200) a direction; the leg's room on each side is 200 less the nodes
+both walks placed, and the leg sets `cut` when it stops at it or a node holds more links
+than one read takes. The answer notes each other namespace it serves rows from for the
+run's record. A failed read of the leg serves the walk alone and is named
+`memory.chain: decision_links_unread`.
+`decision_history.current_across` names the version said latest among the ends a reader
+reads, reading each decision end's active record for its current version's stamp.
+
 ## A decision's history
 
 `memory.history` of a decision key answers the decision's versions beside the page's rows
