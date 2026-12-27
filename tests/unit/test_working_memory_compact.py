@@ -11,8 +11,8 @@ from fastapi import HTTPException
 from pydantic import ValidationError as PydanticValidationError
 
 from server.core import lease_writes
-from server.core.errors import BackendUnavailableError
-from server.memory.api.models_context_offload import ContextFetchInput
+from server.core.errors import BackendUnavailableError, ValidationError
+from server.memory.api.models_context_offload import ContextFetchInput, ContextOffloadInput
 from server.memory.api.models_working_memory import (
     WorkingMemoryAppendInput,
     WorkingMemoryCompactInput,
@@ -135,7 +135,7 @@ async def test_compact_replace_prefix_chars_and_fetch_roundtrip(monkeypatch) -> 
     )
 
     assert out.archived_chars == len(prefix)
-    assert out.archived_blob_key.startswith("blob/")
+    assert out.archived_blob_key.startswith("wmar/")
     assert out.archived_blob_key in out.pointer
     assert "steps 1-2 findings" not in out.pointer
     assert out.value_length <= 600
@@ -389,7 +389,7 @@ async def test_append_on_overflow_compact_archives_prefix_and_appends(monkeypatc
     )
 
     assert out.value_length <= char_limit
-    assert out.archived_blob_key is not None and out.archived_blob_key.startswith("blob/")
+    assert out.archived_blob_key is not None and out.archived_blob_key.startswith("wmar/")
     assert out.archived_chars > 0
     assert out.pointer is not None and "entries 1-N" not in out.pointer
     assert out.archived_blob_key in out.pointer
@@ -851,7 +851,7 @@ async def test_compact_wire_uses_no_caller_declaration(monkeypatch) -> None:
     )
     assert seen == [labels.Declared()]
     assert out.archived_chars == 6
-    assert out.archived_blob_key == context_offload.content_key("first\n")[1]
+    assert out.archived_blob_key == context_offload.content_key("first\n", archive=True)[1]
 
 
 @pytest.mark.asyncio
@@ -1079,7 +1079,8 @@ async def test_overlapping_compactions_keep_later_expiry(
     async with asyncio.timeout(10):
         a, b = await asyncio.gather(compact("block-a", first_ttl), second())
     assert {row["block_key"] for row in writes} == {"block-a", "block-b"}
-    assert a.archived_blob_key == b.archived_blob_key == context_offload.content_key(prefix)[1]
+    assert a.archived_blob_key == b.archived_blob_key
+    assert a.archived_blob_key == context_offload.content_key(prefix, archive=True)[1]
     assert all(a.archived_blob_key in row["content"] for row in writes)
     [blob] = ch.blobs.values()
     assert blob["expires_at"] - blob["created_at"] >= timedelta(days=1)
@@ -1089,3 +1090,61 @@ async def test_overlapping_compactions_keep_later_expiry(
         )
     )
     assert recovered.found and recovered.content == prefix
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("postgres", [False, True], ids=["clickhouse", "postgres"])
+async def test_ordinary_offload_cannot_shorten_committed_archive(monkeypatch, postgres) -> None:
+    from types import SimpleNamespace
+
+    from server.memory.app import offload_heads
+
+    prefix = "0123456789abcdef"
+    head = _head_row(prefix + "keep")
+    ch = StubCH()
+    ch.block_rows.append([head])
+    _patch_ch(monkeypatch, ch)
+    monkeypatch.setattr(wm_handlers.pg, "enabled", lambda: postgres)
+
+    async def write(identity, block_key, decide, *, actor=""):
+        return decide([head])
+
+    async def offload(identity, **kwargs):
+        ch.blobs[identity["org"], identity["namespace"], kwargs["blob_key"]] = kwargs
+
+    async def fetch(org, namespace, blob_key):
+        row = ch.blobs.get((org, namespace, blob_key))
+        return (SimpleNamespace(**row), row["text"]) if row else None
+
+    monkeypatch.setattr(pg_working_memory, "write", write)
+    monkeypatch.setattr(offload_heads, "offload", offload)
+    monkeypatch.setattr(offload_heads, "fetch", fetch)
+    compacted = await wm_handlers.handle_working_memory_compact(
+        WorkingMemoryCompactInput(**_ident(), replace_prefix_chars=len(prefix), ttl_seconds=86400),
+        label=UNLABELLED,
+    )
+    key = compacted.archived_blob_key
+    identity = {k: v for k, v in _ident().items() if k != "block_key"}
+    request = ContextFetchInput(**identity, blob_key=key)
+    before = await context_offload.handle_context_fetch(request)
+    assert before.found and before.expires_at is not None
+    archive = dict(ch.blobs["o", "n", key])
+
+    ordinary = await context_offload.handle_context_offload(
+        ContextOffloadInput(**identity, content=prefix, ttl_seconds=60)
+    )
+    assert ordinary.blob_key == context_offload.content_key(prefix)[1]
+    assert ordinary.blob_key != key
+    for explicit in (key, f"/{key}/"):
+        with pytest.raises(ValidationError) as exc:
+            await context_offload.handle_context_offload(
+                ContextOffloadInput(
+                    **identity, content="overwrite", blob_key=explicit, ttl_seconds=60
+                )
+            )
+        assert exc.value.to_detail()["code"] == "RESERVED_BLOB_KEY"
+
+    after = await context_offload.handle_context_fetch(request)
+    assert after.found and after.content == prefix
+    assert after.expires_at == before.expires_at
+    assert ch.blobs["o", "n", key] == archive

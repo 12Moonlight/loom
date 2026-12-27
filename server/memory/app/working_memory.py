@@ -593,9 +593,9 @@ def _effective_summary(
 
 
 def _preview_pointer(archived_slice: str, summary: str) -> str:
-    """Compute the deterministic pointer line `context.offload` will produce."""
+    """Compute the pointer the archive writer will produce."""
     raw = archived_slice.encode("utf-8")
-    _, blob_key = context_offload.content_key(archived_slice)
+    _, blob_key = context_offload.content_key(archived_slice, archive=True)
     lines = archived_slice.count("\n") + (0 if archived_slice.endswith("\n") else 1)
     return context_offload.render_pointer(blob_key, len(raw), lines, summary)
 
@@ -698,7 +698,7 @@ async def _offload_slice(
     The block lease or row transaction is already released. This separate lease uses
     KeeperMap or Postgres rows and covers only the content key in this namespace.
     """
-    _, blob_key = context_offload.content_key(archived_slice)
+    _, blob_key = context_offload.content_key(archived_slice, archive=True)
     key = json.dumps([input.org, input.namespace, blob_key], separators=(",", ":")).encode()
     name = "working_memory_archive/" + hashlib.sha256(key).hexdigest() + "/0"
     identity = _row_identity(input)
@@ -725,8 +725,10 @@ async def _offload_slice(
         )
         # An unacknowledged send must settle before the next writer can take the key.
         uncertain(True)
-        offload_out = await context_offload.handle_context_offload(
-            offload, previous_version=existing.version if existing is not None else None
+        offload_out = await context_offload._write_offload(
+            offload,
+            archive=True,
+            previous_version=existing.version if existing is not None else None,
         )
         uncertain(False)
     return _CompactionRecord(

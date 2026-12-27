@@ -32,14 +32,16 @@ from server.memory.store.rows import next_version, version_over
 from server.settings import settings
 
 _SUMMARY_CHARS = 200
+_ARCHIVE_PREFIX = "wmar/"
 # A match line of `grep_content`'s answer, `lineno: text`; a context line is `lineno- text`.
 _MATCH_LINE = re.compile(r"^\d+:", re.MULTILINE)
 
 
-def content_key(content: str) -> tuple[str, str]:
+def content_key(content: str, *, archive: bool = False) -> tuple[str, str]:
     """(sha256 hex, content-addressed blob key)."""
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-    return digest, f"blob/{digest[:20]}"
+    prefix = _ARCHIVE_PREFIX if archive else "blob/"
+    return digest, f"{prefix}{digest[:20]}"
 
 
 def default_summary(content: str, *, chars: int = _SUMMARY_CHARS) -> str:
@@ -119,8 +121,12 @@ def _identity_row(input: Any) -> dict[str, Any]:
     }
 
 
-async def handle_context_offload(
-    input: ContextOffloadInput, *, previous_version: int | None = None
+async def handle_context_offload(input: ContextOffloadInput) -> ContextOffloadOutput:
+    return await _write_offload(input, archive=False)
+
+
+async def _write_offload(
+    input: ContextOffloadInput, *, archive: bool, previous_version: int | None = None
 ) -> ContextOffloadOutput:
     from fastapi import HTTPException
 
@@ -133,8 +139,13 @@ async def handle_context_offload(
                 f"content is {len(raw):,} bytes; LOOM_CONTEXT_OFFLOAD_MAX_BYTES is {max_bytes:,}"
             ),
         )
-    sha, auto_key = content_key(input.content)
-    blob_key = input.blob_key.strip("/") or auto_key
+    sha, auto_key = content_key(input.content, archive=archive)
+    blob_key = auto_key if archive else (input.blob_key.strip("/") or auto_key)
+    if not archive and blob_key.startswith(_ARCHIVE_PREFIX):
+        raise ValidationError(
+            f"blob keys under {_ARCHIVE_PREFIX!r} are working-memory archives",
+            code="RESERVED_BLOB_KEY",
+        )
     if blob_key.startswith(PAGE_PREFIX):
         raise ValidationError(
             f"blob keys under {PAGE_PREFIX!r} are memory.search's parked pages",
