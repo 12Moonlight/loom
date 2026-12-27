@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError as PydanticValidationError
 
 from server.core import lease_writes
-from server.core.errors import BackendUnavailableError, ValidationError
+from server.core.errors import BackendUnavailableError
 from server.memory.api.models_context_offload import ContextFetchInput, ContextOffloadInput
 from server.memory.api.models_working_memory import (
     WorkingMemoryAppendInput,
@@ -135,7 +135,7 @@ async def test_compact_replace_prefix_chars_and_fetch_roundtrip(monkeypatch) -> 
     )
 
     assert out.archived_chars == len(prefix)
-    assert out.archived_blob_key.startswith("wmar/")
+    assert out.archived_blob_key.startswith("wma~/")
     assert out.archived_blob_key in out.pointer
     assert "steps 1-2 findings" not in out.pointer
     assert out.value_length <= 600
@@ -389,7 +389,7 @@ async def test_append_on_overflow_compact_archives_prefix_and_appends(monkeypatc
     )
 
     assert out.value_length <= char_limit
-    assert out.archived_blob_key is not None and out.archived_blob_key.startswith("wmar/")
+    assert out.archived_blob_key is not None and out.archived_blob_key.startswith("wma~/")
     assert out.archived_chars > 0
     assert out.pointer is not None and "entries 1-N" not in out.pointer
     assert out.archived_blob_key in out.pointer
@@ -1119,12 +1119,21 @@ async def test_ordinary_offload_cannot_shorten_committed_archive(monkeypatch, po
     monkeypatch.setattr(pg_working_memory, "write", write)
     monkeypatch.setattr(offload_heads, "offload", offload)
     monkeypatch.setattr(offload_heads, "fetch", fetch)
+    identity = {k: v for k, v in _ident().items() if k != "block_key"}
+    digest, ordinary_key = context_offload.content_key(prefix)
+    custom_key = f"wmar/{digest[:20]}"
+    custom_request = ContextFetchInput(**identity, blob_key=custom_key)
+    await context_offload.handle_context_offload(
+        ContextOffloadInput(**identity, content="ordinary content", blob_key=custom_key)
+    )
+    custom_before = await context_offload.handle_context_fetch(custom_request)
+    assert custom_before.found and custom_before.content == "ordinary content"
+
     compacted = await wm_handlers.handle_working_memory_compact(
         WorkingMemoryCompactInput(**_ident(), replace_prefix_chars=len(prefix), ttl_seconds=86400),
         label=UNLABELLED,
     )
     key = compacted.archived_blob_key
-    identity = {k: v for k, v in _ident().items() if k != "block_key"}
     request = ContextFetchInput(**identity, blob_key=key)
     before = await context_offload.handle_context_fetch(request)
     assert before.found and before.expires_at is not None
@@ -1133,18 +1142,15 @@ async def test_ordinary_offload_cannot_shorten_committed_archive(monkeypatch, po
     ordinary = await context_offload.handle_context_offload(
         ContextOffloadInput(**identity, content=prefix, ttl_seconds=60)
     )
-    assert ordinary.blob_key == context_offload.content_key(prefix)[1]
+    assert ordinary.blob_key == ordinary_key
     assert ordinary.blob_key != key
     for explicit in (key, f"/{key}/"):
-        with pytest.raises(ValidationError) as exc:
-            await context_offload.handle_context_offload(
-                ContextOffloadInput(
-                    **identity, content="overwrite", blob_key=explicit, ttl_seconds=60
-                )
-            )
-        assert exc.value.to_detail()["code"] == "RESERVED_BLOB_KEY"
+        with pytest.raises(PydanticValidationError) as exc:
+            ContextOffloadInput(**identity, content="overwrite", blob_key=explicit, ttl_seconds=60)
+        assert exc.value.errors()[0]["loc"] == ("blob_key",)
 
     after = await context_offload.handle_context_fetch(request)
     assert after.found and after.content == prefix
     assert after.expires_at == before.expires_at
     assert ch.blobs["o", "n", key] == archive
+    assert await context_offload.handle_context_fetch(custom_request) == custom_before

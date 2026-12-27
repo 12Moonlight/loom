@@ -32,7 +32,8 @@ from server.memory.store.rows import next_version, version_over
 from server.settings import settings
 
 _SUMMARY_CHARS = 200
-_ARCHIVE_PREFIX = "wmar/"
+# The public offload key grammar excludes `~` on both sides of a rolling upgrade.
+_ARCHIVE_PREFIX = "wma~/"
 # A match line of `grep_content`'s answer, `lineno: text`; a context line is `lineno- text`.
 _MATCH_LINE = re.compile(r"^\d+:", re.MULTILINE)
 
@@ -141,11 +142,6 @@ async def _write_offload(
         )
     sha, auto_key = content_key(input.content, archive=archive)
     blob_key = auto_key if archive else (input.blob_key.strip("/") or auto_key)
-    if not archive and blob_key.startswith(_ARCHIVE_PREFIX):
-        raise ValidationError(
-            f"blob keys under {_ARCHIVE_PREFIX!r} are working-memory archives",
-            code="RESERVED_BLOB_KEY",
-        )
     if blob_key.startswith(PAGE_PREFIX):
         raise ValidationError(
             f"blob keys under {PAGE_PREFIX!r} are memory.search's parked pages",
