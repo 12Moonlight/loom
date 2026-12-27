@@ -23641,6 +23641,35 @@ land. ClickHouse-only reads and writes those tables in ClickHouse as before.
      `tests/unit/test_context_pack_copied.py` check N's side; the mixed-version gate does
      not check this rule.
 
+962. **An issue's field changes are written as event turns only once every live build
+     reads `turn_kind`** (`479_discussion_turn_kind.sql`, additive: one array column of
+     `discussion_turns` with an empty default). N-1 does not name the column, so it
+     reads an event turn as one more comment of its issue thread and serves no
+     `turn_kind`. N reads no issue history, on a `github` or a `linear` team or workspace
+     source, until every live replica runs migration 479
+     (`instances.fleet_at_cached(ISSUE_EVENTS_MIGRATION)`); until then its issue documents
+     are what N-1 writes. A `knowledge.source.add` or `knowledge.source.update` that sends
+     `kind_options.issue_event_fields` answers 503 `OVERLOADED`, reason
+     `rollout_incomplete`, until then (`OptionSpec.gate`); N-1 refuses the key with 422,
+     as a field its wire model does not name. N's entry answers the stored list, or the
+     kind's default when none is stored, before the gate too: the list takes effect at the
+     gate. An issue's revision carries the fields' digest only when they differ from the
+     default, on github and on linear, and a github pull request's never does, so the
+     upgrade rewrites no issue; an issue changed after the gate is written with its
+     history at its next turn. **Rollback**: N-1 keeps the stored option, which it does
+     not read, and serves a written issue's event turns as comments until it writes the
+     issue again. On a github source whose list is not the default, N-1 finds each
+     repository's recorded digest (`ignore_digest`) changed, since it computes the digest
+     without the fields, so it lists every repository whole once and fetches and writes
+     every issue again, without its History, as each stored revision differs from its
+     own; the pull requests keep their revisions and are not read again. A linear copy
+     written under a non-default list carries `#<digest>` after its change time, which
+     N-1 does not read as a time, so its next full listing fetches each such issue once
+     and writes it under a plain revision.
+     `tests/unit/test_discussion_turns_schema.py` and
+     `tests/unit/test_issue_event_fields_option.py` check N's side; the mixed-version gate
+     does not check this rule.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job)
