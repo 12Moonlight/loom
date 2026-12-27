@@ -285,6 +285,17 @@ def _parts(query: str, repeated: _Repeated | None) -> tuple[list[tuple[bytes, ..
     if repeated:
         # Compare implementations on the reported behavior and exact name.
         # Words in the request for a check can occur in an interface comment.
+        if repeated.outcome:
+            # Include the reported exception when comparing a guard to its declaration.
+            return [
+                (
+                    *repeated.action,
+                    *repeated.success,
+                    *repeated.outcome,
+                    *repeated.failure,
+                    *_terms(repeated.name),
+                )
+            ], modifiers
         report, _, _ = query.partition(". ")
         report = report.replace("doing the same thing ", "doing that ")
         return [(*_terms(report), *_terms(repeated.name))], modifiers
@@ -315,6 +326,8 @@ class _Repeated(NamedTuple):
     success: set[bytes]
     failure: set[bytes]
     prohibition: bytes
+    outcome: tuple[bytes, ...] = ()
+    actor: bytes = b""
 
 
 def _prohibition(verb: str, obj: str, context: str) -> bytes:
@@ -361,9 +374,23 @@ def _contrast_check(check: str, verb: str, failed: str) -> str:
     return target[1] if target and target[2] == failed and target[3] == verb else ""
 
 
+_INLINE_GUARD = re.compile(
+    r"(?:[Pp]oint me to|[Ss]how me|[Ff]ind|[Ll]ocate) the (?:check|guard) in (\w+) "
+    rf"that lets (?:an?|the) ([a-z]+) {_DIRECT_ACTION} "
+    r"but (throws|raises an error) (?:if|when) (?:an?|the) ([a-z]+) "
+    r"(?:attempts|tries) the same (direct )?([a-z]+)"
+)
+
+
 def _repeated_action(query: str) -> _Repeated | None:
     report, sep, check = query.rstrip("?.").partition(". ")
     if not sep:
+        if inline := _INLINE_GUARD.fullmatch(report):
+            name, permitted, verb, obj, error, denied, qualifier, attempt = inline.groups()
+            if verb == attempt and (repeat := _repetition(name, verb, obj, permitted, denied)):
+                return repeat._replace(
+                    outcome=tuple(_terms((qualifier or "") + error)), actor=_digest(permitted)
+                )
         return None
     sides = _CONTRAST.split(report)
     if len(sides) != 2:
@@ -378,8 +405,12 @@ def _repeated_action(query: str) -> _Repeated | None:
     )
     if not good or not bad or not (name := _contrast_check(check, good[1], bad[1])):
         return None
-    action = _verb_object(good[1], good[2])
-    success, failure = set(_terms(good[3])), set(_terms(bad[1]))
+    return _repetition(name, good[1], good[2], good[3], bad[1])
+
+
+def _repetition(name: str, verb: str, obj: str, permitted: str, denied: str) -> _Repeated | None:
+    action = _verb_object(verb, obj)
+    success, failure = set(_terms(permitted)), set(_terms(denied))
     if (
         len(action) < 2
         or not success
@@ -388,7 +419,7 @@ def _repeated_action(query: str) -> _Repeated | None:
         or not (success | failure).isdisjoint(action)
     ):
         return None
-    return _Repeated(name, action, success, failure, _prohibition(good[1], good[2], bad[1]))
+    return _Repeated(name, action, success, failure, _prohibition(verb, obj, denied))
 
 
 class _SourceQuery(NamedTuple):
@@ -418,10 +449,10 @@ def _source_query(query: str, catalog: FileCatalog) -> _SourceQuery | None:
     # Exempt only the grammatical occurrence. A later "when I is set" still counts.
     prose = _PRONOUN.sub(lambda m: m[0][:-1] + "i", _ARTICLE.sub("a", query))
     if repeated:
-        # Both sentences have a verified grammatical opening. Preserve
+        # Each sentence has a verified grammatical opening. Preserve
         # the spelling of the named check and every other identifier.
-        report, _, check = prose.partition(". ")
-        prose = report[:1].lower() + report[1:] + ". " + check[:1].lower() + check[1:]
+        report, sep, check = prose.partition(". ")
+        prose = report[:1].lower() + report[1:] + sep + check[:1].lower() + check[1:]
     anchors.update(word for word in _IDENTIFIER.findall(prose) if _SPELLED.search(word))
     if (
         len(terms) < _MIN_SOURCE_TERMS
@@ -803,12 +834,23 @@ class _ErrorEvidence(NamedTuple):
     path: str
     terms: frozenset[bytes]
     prohibition: bytes
+    receiver: bytes
+    owner: bytes
+    guard: bytes
 
-    def supports(self, repeat: _Repeated) -> bool:
-        return self.prohibition == repeat.prohibition
+    def supports(self, repeat: _Repeated, branches: BranchIndex) -> bool:
+        # A named caller must be the enclosing contract or a callback invoked
+        # after clearing this guard in the same enclosing function.
+        return self.prohibition == repeat.prohibition and (
+            not repeat.actor
+            or repeat.actor == self.receiver
+            or (self.path, self.owner, self.guard, repeat.actor) in branches.after_reset
+        )
 
 
-def _error_terms(path: str, name: str, guard: str, message: str) -> _ErrorEvidence:
+def _error_terms(
+    item: LocalFunction, contract: str, name: str, guard: str, message: str
+) -> _ErrorEvidence:
     # Advice in later sentences may mention a permitted alternative.
     first = re.split(r"\.(?:\s|$)", error_message(message), maxsplit=1)[0].strip()
     clause = re.fullmatch(
@@ -825,10 +867,15 @@ def _error_terms(path: str, name: str, guard: str, message: str) -> _ErrorEviden
             # on this receiver. Other calls must not imply that operation.
             if call[2] == name:
                 prohibition = _prohibition("read", call[1], clause[2])
+    owner = item.qualified.split("::")[-2]
+    receiver = contract.replace("::", ".").rpartition(".")[0].rpartition(".")[2]
     return _ErrorEvidence(
-        path,
+        item.path,
         frozenset(_terms(guard + " " + message)),
         prohibition,
+        _digest(receiver.lower()) if receiver and owner.endswith(receiver) else b"",
+        _digest(owner),
+        _digest(guard),
     )
 
 
@@ -928,7 +975,9 @@ def source_catalog(
             lines = source.split("\n")
             for name, item in pending[module.path]:
                 if cause := leading_error(lines, item, name):
-                    errors[name] = _error_terms(module.path, name, *cause)
+                    errors[name] = _error_terms(
+                        item, catalog._owners[name][0].qualified, name, *cause
+                    )
         total += doc.length
         frequency.update(doc.positions.keys())
         if len(frequency) > _VOCABULARY:
@@ -958,7 +1007,7 @@ def source_catalog(
         _intervals=MappingProxyType(interval_sites(catalog, python_files, trees)),
         _limits=_limit_terms(catalog, verified),
         _escapes=MappingProxyType(escape_sites(catalog, verified)),
-        _branches=branches(catalog, verified, lambda s: _cached_terms(s, memo)),
+        _branches=branches(catalog, verified, lambda s: _cached_terms(s, memo), _digest),
         _bounds=MappingProxyType(field_bounds(catalog, verified)),
         _hooks=MappingProxyType(hook_sites(catalog, python_files, trees)),
         _lookups=MappingProxyType(lookup_sites(catalog, python_files, trees)),
@@ -1294,7 +1343,7 @@ class SourceCatalog:
             return (
                 repeat.name == anchor
                 and not _DEFINITION.search(question)
-                and evidence.supports(repeat)
+                and evidence.supports(repeat, self._branches)
                 and repeat.success <= best.doc.positions.keys()
                 and repeat.success.isdisjoint(evidence.terms)
                 and len((set(repeat.action) | repeat.failure) - set(_terms(anchor))) >= 2
