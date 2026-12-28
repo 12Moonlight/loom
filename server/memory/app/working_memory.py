@@ -891,7 +891,7 @@ def _plan_overflow_compaction(
 def _refuse_labelled_compaction(stored: LabelSet) -> None:
     """Refuse archiving labelled content to `context.offload`, which is an unlabelled
     table and would strip block labels and audience restrictions on recovery."""
-    if stored.stored_apart:
+    if stored.stored_apart or stored.reach_removed:
         raise HTTPException(
             status_code=422,
             detail={
@@ -1215,6 +1215,10 @@ async def handle_working_memory_compact_op(
     ctx = labels.WriteContext.current(
         input.org, input.namespace, WORKING_MEMORY_COMPACT, user_id=input.user_id
     )
+    if input.summary:
+        await labels.refuse_drawn_from_items(
+            ctx, "A working memory summary cannot carry restrictions from per-item reads."
+        )
     label = await labels.label_for_write(ctx, labels.Declared.of(input, ()))
     _refuse_labelled_compaction(label)
     out = await handle_working_memory_compact(input, label=label)

@@ -168,7 +168,7 @@ class WorkingMemoryAppendOutput(WorkingMemoryMutationOutput):
     archived_blob_key: str | None = None
     # When overflow compaction ran, how many characters were archived.
     archived_chars: int = 0
-    # When overflow compaction ran, the deterministic pointer line inserted into the block.
+    # When overflow compaction ran, the archive bookmark without the summary.
     pointer: str | None = None
 
 

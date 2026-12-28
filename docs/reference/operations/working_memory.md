@@ -47,7 +47,7 @@ Append text to a working-memory block, creating it when missing.
 | `fill_ratio` | `float` | `value_length / char_limit`, to three places; a write that would pass 1.0 is refused. |
 | `archived_blob_key` | `str \| None` | When overflow compaction ran, the content-addressed key in `context.offload`. |
 | `archived_chars` | `int` | When overflow compaction ran, how many characters were archived. |
-| `pointer` | `str \| None` | When overflow compaction ran, the deterministic pointer line inserted into the block. |
+| `pointer` | `str \| None` | When overflow compaction ran, the archive bookmark without the summary. |
 
 ## `working_memory.compact`
 

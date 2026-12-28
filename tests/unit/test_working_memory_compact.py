@@ -1164,9 +1164,10 @@ async def test_ordinary_offload_cannot_shorten_committed_archive(monkeypatch, po
 
 @pytest.mark.parametrize("postgres", [False, True])
 @pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("removal", [True, False])
 @pytest.mark.asyncio
-async def test_compaction_refuses_a_settled_item_only_label_before_archiving(
-    monkeypatch: pytest.MonkeyPatch, postgres: bool, append: bool
+async def test_compaction_refuses_item_restrictions_and_removals_before_archiving(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool, append: bool, removal: bool
 ) -> None:
     from server.core import label_scope, naming
 
@@ -1195,6 +1196,8 @@ async def test_compaction_refuses_a_settled_item_only_label_before_archiving(
 
     async def settle(org: str, stored: LabelSet, row: Any, *, ctx: Any) -> LabelSet:
         assert row["label_set_id"] == 43 and not stored.entries
+        if removal:
+            return LabelSet((), ("source",), "person", "person")
         return LabelSet((), (), "person", "person", item_set_id=9)
 
     async def forbidden(*args: Any, **kwargs: Any) -> None:
@@ -1270,3 +1273,20 @@ async def test_preflight_refusal_releases_the_archive_for_an_immediate_retry(mon
     monkeypatch.setattr(context_offload.settings, "context_offload_max_bytes", 100)
     retried = await wm_handlers._offload_slice(arg, "long prefix", "note", 60)
     assert retried.archived_chars == 11 and not held
+
+
+@pytest.mark.asyncio
+async def test_caller_summary_cannot_drop_item_attribution(monkeypatch: pytest.MonkeyPatch) -> None:
+    from server.core.errors import DerivedFromMirrorError
+
+    async def refuse(ctx: labels.WriteContext, text: str) -> None:
+        raise DerivedFromMirrorError(text, namespaces=())
+
+    ch = StubCH()
+    _patch_ch(monkeypatch, ch)
+    monkeypatch.setattr(labels, "refuse_drawn_from_items", refuse)
+    with pytest.raises(DerivedFromMirrorError, match="working memory summary"):
+        await wm_handlers.handle_working_memory_compact_op(
+            WorkingMemoryCompactInput(**_ident(), keep_tail_chars=0, summary="restricted summary")
+        )
+    assert not ch.insert_calls and not ch.events

@@ -81,7 +81,8 @@ Identical text in the same namespace can reuse an archive for the same user. Era
 one user leaves other users' archives in place. A writer that needs to declare an
 unlabelled write can pass `labels: []` when its sources allow it.
 
-A block with namespace or item restrictions cannot be archived. The archive does not
+A block with namespace restrictions, item restrictions or pending removals cannot be
+archived. The same rule applies to a summary you supply. The archive does not
 carry those restrictions. The writer checks the block again after storing the archive.
 If the block has changed, the writer plans the edit again. An unused archive expires
 under the same time limit.
