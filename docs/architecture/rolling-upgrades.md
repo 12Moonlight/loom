@@ -22085,12 +22085,13 @@ land. ClickHouse-only reads and writes those tables in ClickHouse as before.
      its counts a key row for a second row of its key. So N writes no key row until every
      live process runs migration 450, as one read of the heartbeats kept 30 seconds says
      (`instances.fleet_at_cached`); an unread fleet writes none. The memory index's
-     migration is 450 too (`MEMORY_INDEX.migration`): while a process below it is live no
-     build begins or vouches for an index and N's searches read no graph, and once N-1 is
-     gone each index vouched for before its last beat is built again from an empty
-     partition, with both legs (`BEGAN_STALE`). The memory staging table's gate is 450 as
-     well (`MEMORY_INDEX.staging_migration`), since a gate is no earlier than its
-     index's: no memory build moves while a process below it is live. A set that queues a
+     migration is no earlier than 450 (`MEMORY_INDEX.migration`, 492 from rule 988):
+     while a process below it is live no build begins or vouches for an index and N's
+     searches read no graph, and once N-1 is gone each index vouched for before its last
+     beat is built again from an empty partition, with both legs (`BEGAN_STALE`). The
+     memory staging table's gate is no earlier either (`MEMORY_INDEX.staging_migration`),
+     since a gate is no earlier than its index's: no memory build moves while a process
+     below it is live. A set that queues a
      memory graph answers 503 `rollout_incomplete` until the same mark. N's memory search
      reads a scope's graph where its `method` row says `hnsw` and N-1 scans it: both
      serve the scope's live heads under the same rank expression and order, the graph
@@ -22105,10 +22106,10 @@ land. ClickHouse-only reads and writes those tables in ClickHouse as before.
      default and turn the index off for. A rollback needs nothing beyond rule 886's:
      N-1's audit counts a key row as a row held twice and builds that index again from an
      empty partition, with value rows alone. `tests/unit/test_memory_vector_writes.py`
-     checks the gate and that the index's migration is the key leg's,
+     checks the gate and that the index's migration is no earlier than the key leg's,
      `tests/unit/test_memory_vector_legs.py` that it names the migration that adds the
      column and what its data step writes, `tests/unit/test_vector_staging_structure.py`
-     that the staging gate changes the staging table, and
+     that the staging gate changes the staging table or is the index's own gate, and
      `tests/unit/test_setting_gates.py` the default's gate. The mixed-version gate does
      not check this rule: it runs every build with its workers off, so no build of N-1
      walks an index beside N's writes, and N-1's build could see a key row only from N's
@@ -24447,6 +24448,77 @@ land. ClickHouse-only reads and writes those tables in ClickHouse as before.
      `tests/unit/test_ask_dispute.py`, `tests/unit/test_ask_timeline.py`,
      `tests/unit/test_superlative_candidates.py` and `tests/unit/test_untrusted_fence.py`
      check N's side; the mixed-version gate does not check this rule.
+
+988. **Each memory scope is a build unit of its own, and a memory set names the scope**
+     (`492_memory_scope_builds.sql`, no statement; `vector_index.SCOPE_BUILD_MIGRATION`):
+     N builds, checks, moves in, turns off and drops each memory scope's partitions of
+     `loom.memory_vectors` under the scope's own `build/memory/<scope>` and
+     `reset/memory/<scope>` rows, and its `knowledge.vector_search_set` takes the memory
+     class with the scope `private` or `shared` and writes that scope's rows alone. N-1
+     builds a namespace whole under the namespace-wide `build` row, which no build of N
+     reads, and takes the memory class with the scope `''` alone. So this migration is the
+     memory index's migration and its staging gate (`MEMORY_INDEX.migration`,
+     `MEMORY_INDEX.staging_migration`): while a process below it is live, N begins and
+     moves no memory build, turns no scope off and sweeps none, since a scope's build
+     would read N-1's partitions as leftovers of its own and drop them, and N's searches
+     read no memory graph. Every memory set of N answers 503 `rollout_incomplete` until
+     the same mark, a scan as a graph: N-1 builds and drops a namespace's graph by the
+     namespace-wide `method` row alone, so it would keep serving the graph of a scope
+     set to a scan, and no scope's row is written while N-1 is live. Meanwhile N reads
+     the namespace-wide `method` and `build` rows as N-1 does for two things alone
+     (`MEMORY_INDEX.scopes_migration`, `state.whole_builds_live`, which takes a fleet it
+     cannot read for one without N-1): a write copies each `hnsw` scope's rows that have
+     no `build` row of their own into the graph N-1 serves for that scope, by the model
+     and width of the namespace-wide `build` row, so N-1's searches propose keys written
+     through N; and the budget counts each namespace's whole build as a unit of scope
+     `''`, the graph N-1 loads and its build in flight beside N's units
+     (`state.budget_states`, `StateSql.graph_bytes_held_whole`). Once N-1 is gone, each
+     scope whose method is `hnsw` builds its graph again from an empty partition, which
+     drops those copies: no scope takes the namespace-wide `build` row for its own, since
+     that row's walk cursor, counts and graph figures cover both scopes' partitions, so
+     it vouches for neither scope alone, and two scopes reading it would count one graph
+     twice in the budget. N's hourly sweep then deletes each org's such rows with one
+     statement; a row's cursor is a copy of a source key that no build of N rewrites
+     (`state.read_slots`). It keeps the row of a namespace where a scope's method is
+     `ivf`: rule 938's one `ivf` build of the namespace's coded copy, which holds both
+     scopes' rows, writes it on N as on N-1 (`methods.build_scope`), and reads the
+     namespace's own `build`, `reset` and `purge` rows (`state.copy_state`). N-1 builds
+     and fills that copy by the namespace-wide `method` row; N by both scopes' rows,
+     with `ivf` while either scope's is, which read the namespace-wide row while N-1 is
+     live, so both builds copy the same namespaces. While both serve, N-1 answers a
+     memory set that names `private` or `shared` with 422 `invalid_scope`, and N one
+     that names no scope; a memory set N-1 serves writes the namespace-wide `method`
+     row, which each scope with no row of its own follows on N, so it can turn such a
+     scope's graph on or off there.
+     N's memory chunk index (rule 922) follows the two scopes (`IndexSpec.follows`): it
+     builds while either scope's method, its own row or with none the namespace-wide
+     one, is `hnsw`, and again after the newer of the namespace-wide `reset` and its own
+     `reset/memory/chunks`, which a scope's set writes when it builds the chunk graph
+     again too. N-1's follows the namespace-wide `method` and `reset` rows alone; with
+     no scope row and no `reset/memory/chunks` while N-1 is live, both read the same
+     rows and build the same chunk graph.
+     An operator therefore sets memory scopes once N-1 has stopped serving
+     ([upgrades](../operations/upgrades.md#memory-graphs-build-per-scope)). N's status
+     lists the memory scopes `private`, `shared` and `chunks`, which an N-1 client reads
+     as any list of scopes. A rollback writes a `reset` over every memory namespace once
+     N-1 serves alone, so N-1 builds each graph again whole and its searches scan until
+     then; it skips a namespace whose newest `reset` is an erasure's with its drop to
+     come, as `state.write_reset` keeps that row, and the erasure's own reset rebuilds
+     it. N-1 builds a graph, the chunk graph too, and the coded copies by the
+     namespace-wide `method` row alone, so it scans a scope whose own row alone names
+     `hnsw` or `ivf`, and N reads those rows again after a roll forward
+     ([rollback](../operations/upgrades.md#rollback)).
+     `tests/unit/test_memory_vector_writes.py` checks that the index's migration is
+     this one and the copy into N-1's graph, `tests/unit/test_vector_staging_structure.py`
+     that the staging gate is no earlier, `tests/unit/test_memory_vector_scope_units.py`
+     the hold, the deletion of the namespace-wide `build` row once N-1 is gone, the
+     budget's count of N-1's builds, that each statement of a scope's build reads that
+     scope alone and that the chunk index follows both scopes' `method` rows, or the
+     namespace-wide one alone with no scope row, and its own reset,
+     `tests/unit/test_vector_search_option.py` that every memory set waits for this migration,
+     and `tests/unit/test_schema_baseline.py` ties the constant to the file. The
+     mixed-version gate does not check this rule: it runs every build with its workers
+     off, so no build of N-1 runs beside N's.
 
 ## What checks them
 
