@@ -741,6 +741,11 @@ fn memory_keys() {
         serde_json::from_str::<serde_json::Value>("false").unwrap(),
         "memory.keys:truncated"
     );
+    assert_eq!(
+        encoded["applied"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "memory.keys:applied"
+    );
 }
 #[test]
 fn memory_list() {
@@ -1155,6 +1160,11 @@ fn memory_search() {
         encoded["coverage"],
         serde_json::from_str::<serde_json::Value>("null").unwrap(),
         "memory.search:coverage"
+    );
+    assert_eq!(
+        encoded["applied"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "memory.search:applied"
     );
     assert_eq!(
         encoded["code_note"],
@@ -2393,6 +2403,11 @@ fn memory_bulk_get() {
         encoded["coverage"],
         serde_json::from_str::<serde_json::Value>("null").unwrap(),
         "memory.bulk_get:coverage"
+    );
+    assert_eq!(
+        encoded["applied"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "memory.bulk_get:applied"
     );
 }
 #[test]
@@ -3711,6 +3726,11 @@ fn memory_export_evidence() {
         encoded["own"],
         serde_json::from_str::<serde_json::Value>("false").unwrap(),
         "memory.export_evidence:own"
+    );
+    assert_eq!(
+        encoded["applied"],
+        serde_json::from_str::<serde_json::Value>("[]").unwrap(),
+        "memory.export_evidence:applied"
     );
 }
 #[test]

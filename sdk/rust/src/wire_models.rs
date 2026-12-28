@@ -12642,6 +12642,12 @@ pub struct MemoryGetOutput {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present_value"
     )]
+    pub applied: Option<Vec<Applied>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
     pub unchanged: Option<bool>,
     #[serde(
         default,
@@ -13865,6 +13871,8 @@ pub struct MemorySearchOutput {
     pub searched: String,
     #[serde(default = "default_memory_search_output_coverage")]
     pub coverage: Option<Coverage>,
+    #[serde(default = "default_memory_search_output_applied")]
+    pub applied: Vec<Applied>,
     #[serde(default = "default_memory_search_output_code_note")]
     pub code_note: String,
     #[serde(default = "default_memory_search_output_reader_block")]
@@ -104153,6 +104161,12 @@ pub struct MemoryBulkGetOutputMemoryGetOutput {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present_value"
     )]
+    pub applied: Option<Vec<Applied>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
     pub unchanged: Option<bool>,
     #[serde(
         default,
@@ -104641,6 +104655,8 @@ pub struct MemoryBulkGetOutput {
     pub missing: Vec<String>,
     #[serde(default = "default_memory_bulk_get_output_coverage")]
     pub coverage: Option<Coverage>,
+    #[serde(default = "default_memory_bulk_get_output_applied")]
+    pub applied: Vec<Applied>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109742,6 +109758,8 @@ pub struct MemoryExportEvidenceOutput {
     pub held_high: Integer,
     #[serde(default = "default_memory_export_evidence_output_own")]
     pub own: bool,
+    #[serde(default = "default_memory_export_evidence_output_applied")]
+    pub applied: Vec<Applied>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114376,6 +114394,8 @@ pub struct MemoryKeysOutput {
     pub keys: Vec<MemoryKeyRef>,
     #[serde(default = "default_memory_keys_output_truncated")]
     pub truncated: bool,
+    #[serde(default = "default_memory_keys_output_applied")]
+    pub applied: Vec<Applied>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -172959,6 +172979,9 @@ fn default_memory_search_output_searched() -> String {
 fn default_memory_search_output_coverage() -> Option<Coverage> {
     serde_json::from_str("null").expect("schema default")
 }
+fn default_memory_search_output_applied() -> Vec<Applied> {
+    serde_json::from_str("[]").expect("schema default")
+}
 fn default_memory_search_output_code_note() -> String {
     serde_json::from_str("\"\"").expect("schema default")
 }
@@ -188187,6 +188210,9 @@ fn default_memory_bulk_get_output_missing() -> Vec<String> {
 fn default_memory_bulk_get_output_coverage() -> Option<Coverage> {
     serde_json::from_str("null").expect("schema default")
 }
+fn default_memory_bulk_get_output_applied() -> Vec<Applied> {
+    serde_json::from_str("[]").expect("schema default")
+}
 fn default_memory_chain_output_audience() -> Option<String> {
     serde_json::from_str("null").expect("schema default")
 }
@@ -188908,6 +188934,9 @@ fn default_memory_export_evidence_output_held_high() -> Integer {
 }
 fn default_memory_export_evidence_output_own() -> bool {
     serde_json::from_str("false").expect("schema default")
+}
+fn default_memory_export_evidence_output_applied() -> Vec<Applied> {
+    serde_json::from_str("[]").expect("schema default")
 }
 fn default_memory_extraction_retry_mine_output_requeued() -> Vec<String> {
     serde_json::from_str("[]").expect("schema default")
@@ -190070,6 +190099,9 @@ fn default_instructions_sync_output_unwritable_namespaces() -> Vec<String> {
 }
 fn default_memory_keys_output_truncated() -> bool {
     serde_json::from_str("false").expect("schema default")
+}
+fn default_memory_keys_output_applied() -> Vec<Applied> {
+    serde_json::from_str("[]").expect("schema default")
 }
 fn default_memory_lineage_output_audience() -> Option<String> {
     serde_json::from_str("null").expect("schema default")

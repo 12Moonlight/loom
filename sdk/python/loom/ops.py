@@ -36471,6 +36471,7 @@ class MemoryBulkGetOutput(TypedDict, total=False):
     results: NotRequired[dict[str, "MemoryGetOutput"]]
     missing: NotRequired[list[str]]
     coverage: NotRequired[Optional["Coverage"]]
+    applied: NotRequired[list["Applied"]]
 
 
 class MemoryGetOutput(TypedDict, total=False):
@@ -36527,6 +36528,7 @@ class MemoryGetOutput(TypedDict, total=False):
     searched: NotRequired[str]
     namespace: NotRequired[str]
     coverage: NotRequired[Optional["Coverage"]]
+    applied: NotRequired[list["Applied"]]
     unchanged: NotRequired[bool]
     memory_id: NotRequired[str]
     value: NotRequired[Union[dict[str, Any], list[Any], str, int, float, bool, None]]
@@ -38124,6 +38126,7 @@ class MemoryExportEvidenceOutput(TypedDict, total=False):
     next_cursor: NotRequired[str]
     held_high: NotRequired[int]
     own: NotRequired[bool]
+    applied: NotRequired[list["Applied"]]
 
 
 class EvidenceChunk(TypedDict, total=False):
@@ -39589,6 +39592,7 @@ class MemoryKeysBody(TypedDict, total=False):
 class MemoryKeysOutput(TypedDict, total=False):
     keys: Required[list["MemoryKeyRef"]]
     truncated: NotRequired[bool]
+    applied: NotRequired[list["Applied"]]
 
 
 class MemoryKeyRef(TypedDict, total=False):
@@ -41589,6 +41593,7 @@ class MemorySearchOutput(TypedDict, total=False):
     private_results: NotRequired[list["MemorySearchHit"]]
     searched: NotRequired[str]
     coverage: NotRequired[Optional["Coverage"]]
+    applied: NotRequired[list["Applied"]]
     code_note: NotRequired[str]
     reader_block: NotRequired[str]
     reader_instructions: NotRequired[str]
