@@ -65,7 +65,7 @@ class WorkingMemoryReplaceInput(_Identity, LabelFields, PerItemOutcomeField):
     new: str = ""
 
 
-class WorkingMemoryCompactInput(_Identity):
+class WorkingMemoryCompactInput(_Identity, LabelFields):
     """Archive a slice of a working-memory block to `context.offload` and replace it
     with a deterministic pointer bookmark under the block's write lease."""
 
@@ -161,6 +161,9 @@ class WorkingMemoryMutationOutput(LabelReply, PerItemRow, PerItemApplied):
     value_length: int
     # `value_length / char_limit`, to three places; a write that would pass 1.0 is refused.
     fill_ratio: float = 0.0
+
+
+class WorkingMemoryAppendOutput(WorkingMemoryMutationOutput):
     # When overflow compaction ran, the content-addressed key in `context.offload`.
     archived_blob_key: str | None = None
     # When overflow compaction ran, how many characters were archived.

@@ -170230,28 +170230,28 @@ impl WebhookRemoveInput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct WorkingMemoryMutationOutput {
-    #[serde(default = "default_working_memory_mutation_output_applied")]
+pub struct WorkingMemoryAppendOutput {
+    #[serde(default = "default_working_memory_append_output_applied")]
     pub applied: Option<Vec<Applied>>,
-    #[serde(default = "default_working_memory_mutation_output_withheld")]
+    #[serde(default = "default_working_memory_append_output_withheld")]
     pub withheld: Option<Withheld>,
-    #[serde(default = "default_working_memory_mutation_output_withheld_from_readers")]
+    #[serde(default = "default_working_memory_append_output_withheld_from_readers")]
     pub withheld_from_readers: Option<Integer>,
-    #[serde(default = "default_working_memory_mutation_output_label_checked")]
+    #[serde(default = "default_working_memory_append_output_label_checked")]
     pub label_checked: Option<bool>,
-    #[serde(default = "default_working_memory_mutation_output_input_namespaces")]
+    #[serde(default = "default_working_memory_append_output_input_namespaces")]
     pub input_namespaces: Vec<String>,
     pub block_key: String,
     pub version: Integer,
     pub char_limit: Integer,
     pub value_length: Integer,
-    #[serde(default = "default_working_memory_mutation_output_fill_ratio")]
+    #[serde(default = "default_working_memory_append_output_fill_ratio")]
     pub fill_ratio: f64,
-    #[serde(default = "default_working_memory_mutation_output_archived_blob_key")]
+    #[serde(default = "default_working_memory_append_output_archived_blob_key")]
     pub archived_blob_key: Option<String>,
-    #[serde(default = "default_working_memory_mutation_output_archived_chars")]
+    #[serde(default = "default_working_memory_append_output_archived_chars")]
     pub archived_chars: Integer,
-    #[serde(default = "default_working_memory_mutation_output_pointer")]
+    #[serde(default = "default_working_memory_append_output_pointer")]
     pub pointer: Option<String>,
 }
 
@@ -170462,7 +170462,7 @@ impl WorkingMemoryAppendInput {
         self,
         client: &crate::Client,
         options: crate::CallOptions,
-    ) -> Result<crate::CallResult<WorkingMemoryMutationOutput>, crate::CallFailure> {
+    ) -> Result<crate::CallResult<WorkingMemoryAppendOutput>, crate::CallFailure> {
         client.call("working_memory.append", &self, options).await
     }
 }
@@ -170487,6 +170487,24 @@ pub struct WorkingMemoryCompactOutput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct WorkingMemoryCompactInput {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
+    pub derived_from_run: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub labels: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value"
+    )]
+    pub derived_from_complete: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -170568,6 +170586,9 @@ impl Default for WorkingMemoryCompactInput {
 impl WorkingMemoryCompactInput {
     pub fn new() -> Self {
         Self {
+            derived_from_run: None,
+            labels: None,
+            derived_from_complete: None,
             org: None,
             namespace: None,
             agent: None,
@@ -170581,6 +170602,22 @@ impl WorkingMemoryCompactInput {
             summary: None,
             ttl_seconds: None,
         }
+    }
+    pub fn derived_from_run(mut self, derived_from_run: impl Into<String>) -> Self {
+        self.derived_from_run = Some(derived_from_run.into());
+        self
+    }
+    pub fn labels(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.labels = Some(Some(labels.into_iter().map(Into::into).collect()));
+        self
+    }
+    pub fn labels_null(mut self) -> Self {
+        self.labels = Some(None);
+        self
+    }
+    pub fn derived_from_complete(mut self, derived_from_complete: bool) -> Self {
+        self.derived_from_complete = Some(derived_from_complete);
+        self
     }
     pub fn org(mut self, org: impl Into<String>) -> Self {
         self.org = Some(org.into());
@@ -171209,6 +171246,27 @@ impl WorkingMemoryRenderInput {
     ) -> Result<crate::CallResult<WorkingMemoryRenderOutput>, crate::CallFailure> {
         client.call("working_memory.render", &self, options).await
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct WorkingMemoryMutationOutput {
+    #[serde(default = "default_working_memory_mutation_output_applied")]
+    pub applied: Option<Vec<Applied>>,
+    #[serde(default = "default_working_memory_mutation_output_withheld")]
+    pub withheld: Option<Withheld>,
+    #[serde(default = "default_working_memory_mutation_output_withheld_from_readers")]
+    pub withheld_from_readers: Option<Integer>,
+    #[serde(default = "default_working_memory_mutation_output_label_checked")]
+    pub label_checked: Option<bool>,
+    #[serde(default = "default_working_memory_mutation_output_input_namespaces")]
+    pub input_namespaces: Vec<String>,
+    pub block_key: String,
+    pub version: Integer,
+    pub char_limit: Integer,
+    pub value_length: Integer,
+    #[serde(default = "default_working_memory_mutation_output_fill_ratio")]
+    pub fill_ratio: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197982,31 +198040,31 @@ fn default_webhook_info_secret_present() -> bool {
 fn default_webhook_list_output_webhooks() -> Vec<WebhookInfo> {
     serde_json::from_str("[]").expect("schema default")
 }
-fn default_working_memory_mutation_output_applied() -> Option<Vec<Applied>> {
+fn default_working_memory_append_output_applied() -> Option<Vec<Applied>> {
     serde_json::from_str("null").expect("schema default")
 }
-fn default_working_memory_mutation_output_withheld() -> Option<Withheld> {
+fn default_working_memory_append_output_withheld() -> Option<Withheld> {
     serde_json::from_str("null").expect("schema default")
 }
-fn default_working_memory_mutation_output_withheld_from_readers() -> Option<Integer> {
+fn default_working_memory_append_output_withheld_from_readers() -> Option<Integer> {
     serde_json::from_str("null").expect("schema default")
 }
-fn default_working_memory_mutation_output_label_checked() -> Option<bool> {
+fn default_working_memory_append_output_label_checked() -> Option<bool> {
     serde_json::from_str("null").expect("schema default")
 }
-fn default_working_memory_mutation_output_input_namespaces() -> Vec<String> {
+fn default_working_memory_append_output_input_namespaces() -> Vec<String> {
     serde_json::from_str("[]").expect("schema default")
 }
-fn default_working_memory_mutation_output_fill_ratio() -> f64 {
+fn default_working_memory_append_output_fill_ratio() -> f64 {
     serde_json::from_str("0.0").expect("schema default")
 }
-fn default_working_memory_mutation_output_archived_blob_key() -> Option<String> {
+fn default_working_memory_append_output_archived_blob_key() -> Option<String> {
     serde_json::from_str("null").expect("schema default")
 }
-fn default_working_memory_mutation_output_archived_chars() -> Integer {
+fn default_working_memory_append_output_archived_chars() -> Integer {
     serde_json::from_str("0").expect("schema default")
 }
-fn default_working_memory_mutation_output_pointer() -> Option<String> {
+fn default_working_memory_append_output_pointer() -> Option<String> {
     serde_json::from_str("null").expect("schema default")
 }
 fn default_working_memory_compact_output_fill_ratio() -> f64 {
@@ -198047,4 +198105,22 @@ fn default_working_memory_block_updated_at() -> Option<String> {
 }
 fn default_working_memory_render_output_blocks() -> Vec<WorkingMemoryBlock> {
     serde_json::from_str("[]").expect("schema default")
+}
+fn default_working_memory_mutation_output_applied() -> Option<Vec<Applied>> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_working_memory_mutation_output_withheld() -> Option<Withheld> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_working_memory_mutation_output_withheld_from_readers() -> Option<Integer> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_working_memory_mutation_output_label_checked() -> Option<bool> {
+    serde_json::from_str("null").expect("schema default")
+}
+fn default_working_memory_mutation_output_input_namespaces() -> Vec<String> {
+    serde_json::from_str("[]").expect("schema default")
+}
+fn default_working_memory_mutation_output_fill_ratio() -> f64 {
+    serde_json::from_str("0.0").expect("schema default")
 }

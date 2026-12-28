@@ -32319,7 +32319,7 @@ export interface WorkingMemoryAppendInput {
   ttl_seconds?: number;
 }
 
-export interface WorkingMemoryMutationOutput {
+export interface WorkingMemoryAppendOutput {
   /** Set when per_item_outcome was served otherwise: kept asked by a writer with no person is stored labelled. */
   applied?: Applied[] | null;
   /** Set on a row not stored for every reader of its target: kept in your own scope, served to its writer alone, or stored for the readers its items admit when they  */
@@ -32341,6 +32341,12 @@ export interface WorkingMemoryMutationOutput {
 }
 
 export interface WorkingMemoryCompactInput {
+  /** A run whose recorded reads this write derives from; they join its label. Default none. */
+  derived_from_run?: string;
+  /** Source namespaces beyond the run's reads; [] for content from outside Loom. Default none. */
+  labels?: string[] | null;
+  /** From a bot registered to declare derivations: build the label from the write's declarations alone; refused 422 declares_derivation_required from any other write */
+  derived_from_complete?: boolean;
   org: string;
   namespace: string;
   agent: string;
@@ -32462,6 +32468,24 @@ export interface WorkingMemoryReplaceInput {
   block_key?: string;
   old: string;
   new?: string;
+}
+
+export interface WorkingMemoryMutationOutput {
+  /** Set when per_item_outcome was served otherwise: kept asked by a writer with no person is stored labelled. */
+  applied?: Applied[] | null;
+  /** Set on a row not stored for every reader of its target: kept in your own scope, served to its writer alone, or stored for the readers its items admit when they  */
+  withheld?: Withheld | null;
+  /** How many readers of the target the items' access lists leave out; absent when none is. */
+  withheld_from_readers?: number | null;
+  /** True when the server computed this write's label; null from a server that does not check labels. */
+  label_checked?: boolean | null;
+  /** Namespaces the label of the stored row names; empty when the write stored it in the namespace itself, or stored no row (a merge, a restatement or a dry run). */
+  input_namespaces?: string[];
+  block_key: string;
+  version: number;
+  char_limit: number;
+  value_length: number;
+  fill_ratio?: number;
 }
 
 export interface WorkingMemorySetInput {
@@ -33788,7 +33812,7 @@ export interface OpMap {
   "webhook.list": { input: WebhookListInput; output: WebhookListOutput };
   "webhook.register": { input: WebhookRegisterInput; output: WebhookRegisterOutput };
   "webhook.remove": { input: WebhookRemoveInput; output: WebhookRemoveOutput };
-  "working_memory.append": { input: WorkingMemoryAppendInput; output: WorkingMemoryMutationOutput };
+  "working_memory.append": { input: WorkingMemoryAppendInput; output: WorkingMemoryAppendOutput };
   "working_memory.compact": { input: WorkingMemoryCompactInput; output: WorkingMemoryCompactOutput };
   "working_memory.delete": { input: WorkingMemoryDeleteInput; output: WorkingMemoryDeleteOutput };
   "working_memory.get": { input: WorkingMemoryGetInput; output: WorkingMemoryGetOutput };

@@ -139,9 +139,12 @@ async def test_compacted_prefix_can_be_fetched_without_losing_the_tail(
     prefix = "Earlier observation.\n" * 40
     tail = "Still in use."
     async with httpx.AsyncClient(base_url=control_plane_url, timeout=60) as c:
-        await _call(c, tok, "working_memory.set", {**block, "content": prefix + tail})
+        await _call(c, tok, "working_memory.set", {**block, "content": prefix + tail, "labels": []})
         out = await _call(
-            c, tok, "working_memory.compact", {**block, "replace_prefix_chars": len(prefix)}
+            c,
+            tok,
+            "working_memory.compact",
+            {**block, "replace_prefix_chars": len(prefix), "labels": []},
         )
         got = await _call(c, tok, "working_memory.get", block)
         blob = await _call(

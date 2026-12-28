@@ -77,6 +77,10 @@ in the same namespace before `ttl_seconds` expires. The bookmark stays in the bl
 after the archive expires. Set `on_overflow` to `compact` on `working_memory.append` to
 archive a prefix only when the addition would exceed the block limit.
 
+Identical text in the same namespace can reuse an archive for the same user. Erasing
+one user leaves other users' archives in place. A writer that needs to declare an
+unlabelled write can pass `labels: []` when its sources allow it.
+
 A block with namespace or item restrictions cannot be archived. The archive does not
 carry those restrictions. The writer checks the block again after storing the archive.
 If the block has changed, the writer plans the edit again. An unused archive expires

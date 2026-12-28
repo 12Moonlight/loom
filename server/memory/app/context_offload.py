@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -38,11 +38,14 @@ _ARCHIVE_PREFIX = "wma~/"
 _MATCH_LINE = re.compile(r"^\d+:", re.MULTILINE)
 
 
-def content_key(content: str, *, archive: bool = False) -> tuple[str, str]:
+def content_key(content: str, *, archive_user: str | None = None) -> tuple[str, str]:
     """(sha256 hex, content-addressed blob key)."""
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-    prefix = _ARCHIVE_PREFIX if archive else "blob/"
-    return digest, f"{prefix}{digest[:20]}"
+    if archive_user is None:
+        return digest, f"blob/{digest[:20]}"
+    # Erasure follows the user who owns the archive. Only that user may reuse its key.
+    owned = hashlib.sha256((digest + archive_user).encode("utf-8")).hexdigest()
+    return digest, f"{_ARCHIVE_PREFIX}{owned[:20]}"
 
 
 def default_summary(content: str, *, chars: int = _SUMMARY_CHARS) -> str:
@@ -127,7 +130,11 @@ async def handle_context_offload(input: ContextOffloadInput) -> ContextOffloadOu
 
 
 async def _write_offload(
-    input: ContextOffloadInput, *, archive: bool, previous_version: int | None = None
+    input: ContextOffloadInput,
+    *,
+    archive: bool,
+    previous_version: int | None = None,
+    uncertain: Callable[[bool], None] | None = None,
 ) -> ContextOffloadOutput:
     from fastapi import HTTPException
 
@@ -140,7 +147,7 @@ async def _write_offload(
                 f"content is {len(raw):,} bytes; LOOM_CONTEXT_OFFLOAD_MAX_BYTES is {max_bytes:,}"
             ),
         )
-    sha, auto_key = content_key(input.content, archive=archive)
+    sha, auto_key = content_key(input.content, archive_user=input.user_id if archive else None)
     blob_key = auto_key if archive else (input.blob_key.strip("/") or auto_key)
     if blob_key.startswith(PAGE_PREFIX):
         raise ValidationError(
@@ -154,6 +161,11 @@ async def _write_offload(
         if not input.summary.strip():
             # A preview, not the caller's text: Postgres stores no NUL.
             summary = summary.replace("\x00", "")
+        if uncertain is not None:
+            offload_heads.refuse_unstorable(
+                **_identity_row(input), content_type=input.content_type, summary=summary
+            )
+            uncertain(True)
         await offload_heads.offload(
             _identity_row(input),
             blob_key=blob_key,
@@ -166,6 +178,8 @@ async def _write_offload(
             expires_at=expires,
         )
     else:
+        if uncertain is not None:
+            uncertain(True)
         await _insert_row(input, blob_key, raw, sha, summary, now, expires, previous_version)
     lines = input.content.count("\n") + (0 if input.content.endswith("\n") else 1)
     return ContextOffloadOutput(

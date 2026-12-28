@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from server.memory.api.models_working_memory import (
     WorkingMemoryAppendInput,
+    WorkingMemoryAppendOutput,
     WorkingMemoryCompactInput,
     WorkingMemoryCompactOutput,
     WorkingMemoryDeleteInput,
@@ -57,7 +58,7 @@ working_memory_append = Operation(
     stores_content=True,
     maturity="experimental",
     input_model=WorkingMemoryAppendInput,
-    output_model=WorkingMemoryMutationOutput,
+    output_model=WorkingMemoryAppendOutput,
     handler=handle_working_memory_append_op,
     idempotent=False,
     required_role=Role.WRITER,

@@ -625,7 +625,7 @@ async def test_compact_and_overflow_append_refuse_labelled_content_without_writi
 
 
 @pytest.mark.asyncio
-async def test_pointer_response_excludes_user_text_and_ordinary_mutations_return_none(
+async def test_only_compaction_returns_a_pointer_and_it_excludes_user_text(
     monkeypatch,
 ) -> None:
     ch = StubCH()
@@ -651,7 +651,7 @@ async def test_pointer_response_excludes_user_text_and_ordinary_mutations_return
     assert "caller secret note" not in out_named.pointer
     assert "step A completed" not in out_named.pointer
 
-    # Ordinary mutations return pointer=None
+    # Only append can compact as part of another mutation.
     ch.block_rows = [[_head_row("hello world", char_limit=500)]]
     set_out = await wm_handlers.handle_working_memory_set(
         WorkingMemorySetInput(**_ident(), content="hello world"), label=UNLABELLED
@@ -662,8 +662,8 @@ async def test_pointer_response_excludes_user_text_and_ordinary_mutations_return
     app_out = await wm_handlers.handle_working_memory_append(
         WorkingMemoryAppendInput(**_ident(), addition="again"), label=UNLABELLED
     )
-    assert set_out.pointer is None and set_out.archived_blob_key is None
-    assert rep_out.pointer is None and rep_out.archived_blob_key is None
+    for result in (set_out, rep_out):
+        assert not {"pointer", "archived_blob_key", "archived_chars"} & result.model_dump().keys()
     assert app_out.pointer is None and app_out.archived_blob_key is None
 
 
@@ -820,7 +820,7 @@ async def test_sdk_working_memory_client_compact_and_append_on_overflow() -> Non
 
     client = WorkingMemoryClient(FakeAgent())  # type: ignore[arg-type]
 
-    await client.compact(keep_tail_chars=500, summary="old notes", ttl_seconds=3600)
+    await client.compact(keep_tail_chars=500, summary="old notes", ttl_seconds=3600, labels=[])
     await client.append(
         "new line",
         on_overflow="compact",
@@ -829,6 +829,7 @@ async def test_sdk_working_memory_client_compact_and_append_on_overflow() -> Non
     )
 
     assert calls[0][0] == "/v1/working_memory.compact"
+    assert calls[0][1]["labels"] == []
     assert calls[0][1]["keep_tail_chars"] == 500
     assert calls[0][1]["summary"] == "old notes"
     assert calls[0][1]["ttl_seconds"] == 3600
@@ -840,7 +841,7 @@ async def test_sdk_working_memory_client_compact_and_append_on_overflow() -> Non
 
 
 @pytest.mark.asyncio
-async def test_compact_wire_uses_no_caller_declaration(monkeypatch) -> None:
+async def test_compact_wire_preserves_an_explicit_empty_declaration(monkeypatch) -> None:
     ch = StubCH()
     ch.block_rows = [[_head_row("first\nrest")]]
     _patch_ch(monkeypatch, ch)
@@ -852,11 +853,11 @@ async def test_compact_wire_uses_no_caller_declaration(monkeypatch) -> None:
 
     monkeypatch.setattr(labels, "label_for_write", capture)
     out = await wm_handlers.handle_working_memory_compact_op(
-        WorkingMemoryCompactInput(**_ident(), replace_prefix_chars=6)
+        WorkingMemoryCompactInput(**_ident(), replace_prefix_chars=6, labels=[])
     )
-    assert seen == [labels.Declared()]
+    assert seen == [labels.Declared(labels=())]
     assert out.archived_chars == 6
-    assert out.archived_blob_key == context_offload.content_key("first\n", archive=True)[1]
+    assert out.archived_blob_key == context_offload.content_key("first\n", archive_user="u")[1]
 
 
 @pytest.mark.asyncio
@@ -1085,7 +1086,7 @@ async def test_overlapping_compactions_keep_later_expiry(
         a, b = await asyncio.gather(compact("block-a", first_ttl), second())
     assert {row["block_key"] for row in writes} == {"block-a", "block-b"}
     assert a.archived_blob_key == b.archived_blob_key
-    assert a.archived_blob_key == context_offload.content_key(prefix, archive=True)[1]
+    assert a.archived_blob_key == context_offload.content_key(prefix, archive_user="u")[1]
     assert all(a.archived_blob_key in row["content"] for row in writes)
     [blob] = ch.blobs.values()
     assert blob["expires_at"] - blob["created_at"] >= timedelta(days=1)
@@ -1215,3 +1216,57 @@ async def test_compaction_refuses_a_settled_item_only_label_before_archiving(
             )
     assert denied.value.detail["code"] == "LABELLED_COMPACTION_UNSUPPORTED"
     assert not ch.insert_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttls", [(60, 86400), (86400, 60)])
+async def test_erasing_one_archive_owner_preserves_the_other_copy(monkeypatch, ttls):
+    ch = StubCH()
+    _patch_ch(monkeypatch, ch)
+    text = "A common prefix."
+    ch.block_rows = [[_head_row(text + "tail")]]
+    keys = {}
+    for owner, ttl in zip(("alice", "bob"), ttls, strict=True):
+        out = await wm_handlers.handle_working_memory_compact(
+            WorkingMemoryCompactInput(
+                **_ident(user_id=owner), replace_prefix_chars=len(text), ttl_seconds=ttl
+            ),
+            label=UNLABELLED,
+        )
+        keys[owner] = out.archived_blob_key
+    assert keys["alice"] != keys["bob"]
+    assert {r["user_id"] for r in ch.blobs.values()} == {"alice", "bob"}
+    ch.blobs = {k: r for k, r in ch.blobs.items() if r["user_id"] != "alice"}
+    identity = _ident(user_id="bob")
+    identity.pop("block_key")
+    fetched = await context_offload.handle_context_fetch(
+        ContextFetchInput(**identity, blob_key=keys["bob"])
+    )
+    assert fetched.found and fetched.content == text
+
+
+@pytest.mark.asyncio
+async def test_preflight_refusal_releases_the_archive_for_an_immediate_retry(monkeypatch):
+    ch = StubCH()
+    _patch_ch(monkeypatch, ch)
+    held = False
+
+    @asynccontextmanager
+    async def lease(names, **kwargs):
+        assert not held
+
+        def mark(value):
+            nonlocal held
+            held = value
+
+        yield mark
+
+    monkeypatch.setattr(lease_writes, "fenced_many", lease)
+    arg = WorkingMemoryCompactInput(**_ident(), keep_tail_chars=0)
+    monkeypatch.setattr(context_offload.settings, "context_offload_max_bytes", 3)
+    with pytest.raises(HTTPException) as refused:
+        await wm_handlers._offload_slice(arg, "long prefix", "note", 60)
+    assert refused.value.status_code == 413 and not held
+    monkeypatch.setattr(context_offload.settings, "context_offload_max_bytes", 100)
+    retried = await wm_handlers._offload_slice(arg, "long prefix", "note", 60)
+    assert retried.archived_chars == 11 and not held

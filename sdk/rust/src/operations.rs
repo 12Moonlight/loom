@@ -8004,7 +8004,7 @@ impl crate::Client {
     pub async fn working_memory_append(
         &self,
         request: crate::WorkingMemoryAppendInput,
-    ) -> Result<crate::WorkingMemoryMutationOutput, crate::Error> {
+    ) -> Result<crate::WorkingMemoryAppendOutput, crate::Error> {
         self.working_memory_append_with_options(request, crate::CallOptions::default())
             .await
             .map(|result| result.data)
@@ -8015,7 +8015,7 @@ impl crate::Client {
         &self,
         request: crate::WorkingMemoryAppendInput,
         options: crate::CallOptions,
-    ) -> Result<crate::CallResult<crate::WorkingMemoryMutationOutput>, crate::CallFailure> {
+    ) -> Result<crate::CallResult<crate::WorkingMemoryAppendOutput>, crate::CallFailure> {
         self.call("working_memory.append", &request, options).await
     }
     /// Call `working_memory.replace`.

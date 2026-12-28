@@ -7426,7 +7426,7 @@ impl crate::blocking::Client {
     pub fn working_memory_append(
         &self,
         request: crate::WorkingMemoryAppendInput,
-    ) -> Result<crate::WorkingMemoryMutationOutput, crate::Error> {
+    ) -> Result<crate::WorkingMemoryAppendOutput, crate::Error> {
         self.working_memory_append_with_options(request, crate::CallOptions::default())
             .map(|result| result.data)
             .map_err(|failure| failure.error)
@@ -7436,7 +7436,7 @@ impl crate::blocking::Client {
         &self,
         request: crate::WorkingMemoryAppendInput,
         options: crate::CallOptions,
-    ) -> Result<crate::CallResult<crate::WorkingMemoryMutationOutput>, crate::CallFailure> {
+    ) -> Result<crate::CallResult<crate::WorkingMemoryAppendOutput>, crate::CallFailure> {
         self.call("working_memory.append", &request, options)
     }
     /// Call `working_memory.replace`.

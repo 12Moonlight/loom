@@ -5919,10 +5919,10 @@ class WorkingMemoryOps:
 
     async def append(
         self, body: _ops.WorkingMemoryAppendBody | None = None, /, **options: Any
-    ) -> _ops.WorkingMemoryMutationOutput:
+    ) -> _ops.WorkingMemoryAppendOutput:
         """`working_memory.append`."""
         return cast(
-            "_ops.WorkingMemoryMutationOutput",
+            "_ops.WorkingMemoryAppendOutput",
             await self._agent.call("working_memory.append", body, **options),
         )
 

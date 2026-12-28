@@ -9033,7 +9033,7 @@ OPS: dict[str, OpSpec] = {
         "working_memory.append",
         "WorkingMemoryAppendInput",
         "WorkingMemoryAppendBody",
-        "WorkingMemoryMutationOutput",
+        "WorkingMemoryAppendOutput",
         False,
         "writer",
         "experimental",
@@ -53504,7 +53504,7 @@ class WorkingMemoryAppendBody(TypedDict, total=False):
     ttl_seconds: NotRequired[int]
 
 
-class WorkingMemoryMutationOutput(TypedDict, total=False):
+class WorkingMemoryAppendOutput(TypedDict, total=False):
     applied: NotRequired[Optional[list["Applied"]]]
     withheld: NotRequired[Optional["Withheld"]]
     withheld_from_readers: NotRequired[Optional[int]]
@@ -53523,6 +53523,9 @@ class WorkingMemoryMutationOutput(TypedDict, total=False):
 class WorkingMemoryCompactInput(TypedDict, total=False):
     "Archive a slice of a working-memory block to `context.offload` and replace it"
 
+    derived_from_run: NotRequired[str]
+    labels: NotRequired[Optional[list[str]]]
+    derived_from_complete: NotRequired[bool]
     org: Required[str]
     namespace: Required[str]
     agent: Required[str]
@@ -53540,6 +53543,9 @@ class WorkingMemoryCompactInput(TypedDict, total=False):
 class WorkingMemoryCompactBody(TypedDict, total=False):
     "Archive a slice of a working-memory block to `context.offload` and replace it"
 
+    derived_from_run: NotRequired[str]
+    labels: NotRequired[Optional[list[str]]]
+    derived_from_complete: NotRequired[bool]
     org: NotRequired[str]
     namespace: NotRequired[str]
     agent: NotRequired[str]
@@ -53715,6 +53721,19 @@ class WorkingMemoryReplaceBody(TypedDict, total=False):
     block_key: NotRequired[str]
     old: Required[str]
     new: NotRequired[str]
+
+
+class WorkingMemoryMutationOutput(TypedDict, total=False):
+    applied: NotRequired[Optional[list["Applied"]]]
+    withheld: NotRequired[Optional["Withheld"]]
+    withheld_from_readers: NotRequired[Optional[int]]
+    label_checked: NotRequired[Optional[bool]]
+    input_namespaces: NotRequired[list[str]]
+    block_key: Required[str]
+    version: Required[int]
+    char_limit: Required[int]
+    value_length: Required[int]
+    fill_ratio: NotRequired[float]
 
 
 class WorkingMemorySetInput(TypedDict, total=False):

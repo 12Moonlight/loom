@@ -57,6 +57,9 @@ Archive a slice of a working-memory block to `context.offload` and replace it wi
 
 | Input field | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `derived_from_run` | `str` | `''` | A run whose recorded reads this write derives from; they join its label. |
+| `labels` | `list[str] \| None` | `None` | Source namespaces beyond the run's reads; [] for content from outside Loom. |
+| `derived_from_complete` | `bool` | `False` | From a bot registered to declare derivations: build the label from the write's declarations alone; refused 422 declares_derivation_required from any other writer. |
 | `org` | `str` | required | The tenant (first element of the identity tuple). |
 | `namespace` | `str` | required | The namespace the op reads or writes. |
 | `agent` | `str` | required | The writing or reading agent; `'-'` or `'*'` means any agent where the op allows it. |
@@ -201,9 +204,6 @@ Replace exact text inside a working-memory block.
 | `char_limit` | `int` | The block's size cap in characters after the write. |
 | `value_length` | `int` | Length of the block's content after the write, in characters. |
 | `fill_ratio` | `float` | `value_length / char_limit`, to three places; a write that would pass 1.0 is refused. |
-| `archived_blob_key` | `str \| None` | When overflow compaction ran, the content-addressed key in `context.offload`. |
-| `archived_chars` | `int` | When overflow compaction ran, how many characters were archived. |
-| `pointer` | `str \| None` | When overflow compaction ran, the deterministic pointer line inserted into the block. |
 
 ## `working_memory.set`
 
@@ -246,8 +246,5 @@ The options each MCP listing of this op leaves out; a call that sends one is ser
 | `char_limit` | `int` | The block's size cap in characters after the write. |
 | `value_length` | `int` | Length of the block's content after the write, in characters. |
 | `fill_ratio` | `float` | `value_length / char_limit`, to three places; a write that would pass 1.0 is refused. |
-| `archived_blob_key` | `str \| None` | When overflow compaction ran, the content-addressed key in `context.offload`. |
-| `archived_chars` | `int` | When overflow compaction ran, how many characters were archived. |
-| `pointer` | `str \| None` | When overflow compaction ran, the deterministic pointer line inserted into the block. |
 
 <!-- prettier-ignore-end -->

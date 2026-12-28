@@ -49,6 +49,7 @@ from server.memory.api.models_context_offload import ContextFetchInput, ContextO
 from server.memory.api.models_working_memory import (
     DEFAULT_CHAR_LIMIT,
     WorkingMemoryAppendInput,
+    WorkingMemoryAppendOutput,
     WorkingMemoryBlock,
     WorkingMemoryCompactInput,
     WorkingMemoryCompactOutput,
@@ -764,29 +765,15 @@ def _stays(label: LabelSet, other: dict[str, Any]) -> bool:
     return labels.is_kept(label) or label_rules.holds_kept(other)
 
 
-def _mutation_output(
-    row: dict[str, Any],
-    label: LabelSet,
-    *,
-    compaction: _CompactionRecord | None = None,
-) -> WorkingMemoryMutationOutput:
-    """The answer to a write: the block as written, and the label it stores with its
-    per-item outcome (`labels.answer_fields`)."""
+def _mutation_fields(row: dict[str, Any], label: LabelSet) -> dict[str, Any]:
+    """The written block and its label, with the per-item outcome."""
     content, char_limit = row["content"], row["char_limit"]
-    extra: dict[str, Any] = {}
-    if compaction is not None:
-        extra = {
-            "archived_blob_key": compaction.blob_key,
-            "archived_chars": compaction.archived_chars,
-            "pointer": compaction.response_pointer,
-        }
-    return WorkingMemoryMutationOutput(
+    return dict(
         block_key=row["block_key"],
         version=row["version"],
         char_limit=char_limit,
         value_length=len(content),
         fill_ratio=fill_ratio(len(content), char_limit),
-        **extra,
         **labels.answer_fields(label, stored=True),
     )
 
@@ -829,10 +816,10 @@ def _effective_summary(
     return context_offload.default_summary(archived_slice, chars=limit)
 
 
-def _preview_pointer(archived_slice: str, summary: str) -> str:
+def _preview_pointer(archived_slice: str, summary: str, user_id: str) -> str:
     """Compute the pointer the archive writer will produce."""
     raw = archived_slice.encode("utf-8")
-    _, blob_key = context_offload.content_key(archived_slice, archive=True)
+    _, blob_key = context_offload.content_key(archived_slice, archive_user=user_id)
     lines = archived_slice.count("\n") + (0 if archived_slice.endswith("\n") else 1)
     return context_offload.render_pointer(blob_key, len(raw), lines, summary)
 
@@ -843,6 +830,7 @@ def _plan_overflow_compaction(
     separator: str,
     char_limit: int,
     caller_summary: str,
+    user_id: str,
 ) -> tuple[str, str, str]:
     """Plan prefix compaction for `working_memory.append(..., on_overflow='compact')`.
 
@@ -854,14 +842,14 @@ def _plan_overflow_compaction(
         _trim_to_limit(kept, char_limit)
 
     sep_kept = f"{separator}{kept}" if kept else ""
-    base_ptr_len = len(_preview_pointer(existing, "x")) - 1
+    base_ptr_len = len(_preview_pointer(existing, "x", user_id)) - 1
 
     min_summary = _effective_summary(
         existing,
         caller_summary,
         max_summary_chars=max(1, char_limit - len(sep_kept) - base_ptr_len - 2),
     )
-    full_ptr = _preview_pointer(existing, min_summary)
+    full_ptr = _preview_pointer(existing, min_summary, user_id)
     full_content = separator.join(p for p in (full_ptr, kept) if p)
     if len(full_content) > char_limit:
         _trim_to_limit(full_content, char_limit)
@@ -887,7 +875,7 @@ def _plan_overflow_compaction(
             caller_summary,
             max_summary_chars=avail_for_summary if avail_for_summary > 0 else 1,
         )
-        pointer = _preview_pointer(archived_slice, eff_summary)
+        pointer = _preview_pointer(archived_slice, eff_summary, user_id)
         prefix_block = _join_pointer_and_tail(pointer, tail)
         candidate = separator.join(p for p in (prefix_block, kept) if p)
         if len(candidate) <= char_limit:
@@ -935,7 +923,7 @@ async def _offload_slice(
     The block lease or row transaction is already released. This separate lease uses
     KeeperMap or Postgres rows and covers only the content key in this namespace.
     """
-    _, blob_key = context_offload.content_key(archived_slice, archive=True)
+    _, blob_key = context_offload.content_key(archived_slice, archive_user=input.user_id)
     key = json.dumps([input.org, input.namespace, blob_key], separators=(",", ":")).encode()
     name = "working_memory_archive/" + hashlib.sha256(key).hexdigest() + "/0"
     identity = _row_identity(input)
@@ -953,18 +941,17 @@ async def _offload_slice(
             return _CompactionRecord(
                 blob_key=blob_key,
                 archived_chars=len(archived_slice),
-                block_pointer=_preview_pointer(archived_slice, summary),
+                block_pointer=_preview_pointer(archived_slice, summary, input.user_id),
                 response_pointer=_metadata_pointer(archived_slice, blob_key),
             )
 
         offload = ContextOffloadInput(
             **identity, content=archived_slice, summary=summary, ttl_seconds=ttl_seconds
         )
-        # An unacknowledged send must settle before the next writer can take the key.
-        uncertain(True)
         offload_out = await context_offload._write_offload(
             offload,
             archive=True,
+            uncertain=uncertain,
             previous_version=existing.version if existing is not None else None,
         )
         uncertain(False)
@@ -1103,12 +1090,12 @@ async def handle_working_memory_set(
         keeps_text=False,
         ctx=_context(input, WORKING_MEMORY_SET),
     )
-    return _mutation_output(row, stored)
+    return WorkingMemoryMutationOutput(**_mutation_fields(row, stored))
 
 
 async def handle_working_memory_append_op(
     input: WorkingMemoryAppendInput,
-) -> WorkingMemoryMutationOutput:
+) -> WorkingMemoryAppendOutput:
     """working_memory.append over the wire: the evidence part of the label is computed once,
     before the lease; the served head's label joins it under the lease. A stored write is
     counted as `set`'s is."""
@@ -1120,7 +1107,7 @@ async def handle_working_memory_append_op(
 
 async def handle_working_memory_append(
     input: WorkingMemoryAppendInput, *, label: LabelSet
-) -> WorkingMemoryMutationOutput:
+) -> WorkingMemoryAppendOutput:
     """Write head + separator + addition, or the addition alone to a missing block, less what
     the addition repeats of a private note of the caller's, under `label` with the head's
     label added: the separator stands between two texts only, and nothing may be left of
@@ -1149,7 +1136,7 @@ async def handle_working_memory_append(
             return content, char_limit
         _refuse_labelled_compaction(stored)
         archived_slice, tail, eff_summary = _plan_overflow_compaction(
-            existing, kept, input.separator, char_limit, kept_summary
+            existing, kept, input.separator, char_limit, kept_summary, input.user_id
         )
 
         def rebuild(ptr: str) -> str:
@@ -1167,7 +1154,12 @@ async def handle_working_memory_append(
     row, stored, rec = await _write_block_with_offload(
         input, plan, label, ctx=_context(input, WORKING_MEMORY_APPEND)
     )
-    return _mutation_output(row, stored, compaction=rec)
+    return WorkingMemoryAppendOutput(
+        **_mutation_fields(row, stored),
+        archived_blob_key=rec.blob_key if rec else None,
+        archived_chars=rec.archived_chars if rec else 0,
+        pointer=rec.response_pointer if rec else None,
+    )
 
 
 async def handle_working_memory_replace_op(
@@ -1213,7 +1205,7 @@ async def handle_working_memory_replace(
 
     ctx = _context(input, WORKING_MEMORY_REPLACE)
     row, stored = await _write_block(input, change, label, keeps_text=True, ctx=ctx)
-    return _mutation_output(row, stored)
+    return WorkingMemoryMutationOutput(**_mutation_fields(row, stored))
 
 
 async def handle_working_memory_compact_op(
@@ -1223,7 +1215,7 @@ async def handle_working_memory_compact_op(
     ctx = labels.WriteContext.current(
         input.org, input.namespace, WORKING_MEMORY_COMPACT, user_id=input.user_id
     )
-    label = await labels.label_for_write(ctx, labels.Declared())
+    label = await labels.label_for_write(ctx, labels.Declared.of(input, ()))
     _refuse_labelled_compaction(label)
     out = await handle_working_memory_compact(input, label=label)
     if out.archived_chars > 0:
@@ -1309,14 +1301,14 @@ async def handle_working_memory_compact(
 
             fixed_overhead = len(tail) + (0 if not tail or tail.startswith("\n") else 1)
 
-        base_ptr_len = len(_preview_pointer(archived_slice, "x")) - 1
+        base_ptr_len = len(_preview_pointer(archived_slice, "x", input.user_id)) - 1
         avail_for_summary = char_limit - fixed_overhead - base_ptr_len - 2
         eff_summary = _effective_summary(
             archived_slice,
             kept_summary,
             max_summary_chars=avail_for_summary if avail_for_summary > 0 else 1,
         )
-        preview = rebuild(_preview_pointer(archived_slice, eff_summary))
+        preview = rebuild(_preview_pointer(archived_slice, eff_summary, input.user_id))
         _trim_to_limit(preview, char_limit)
 
         return _OffloadPlan(
