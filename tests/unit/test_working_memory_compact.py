@@ -1290,3 +1290,32 @@ async def test_caller_summary_cannot_drop_item_attribution(monkeypatch: pytest.M
             WorkingMemoryCompactInput(**_ident(), keep_tail_chars=0, summary="restricted summary")
         )
     assert not ch.insert_calls and not ch.events
+
+
+@pytest.mark.asyncio
+async def test_a_narrow_token_can_keep_the_block_but_cannot_archive_it(monkeypatch):
+    from server.core.errors import AuthInsufficientError
+
+    ch = StubCH()
+    ch.block_rows = [[_head_row("older " * 50, char_limit=320)]]
+    _patch_ch(monkeypatch, ch)
+    monkeypatch.setattr(wm_handlers, "request_narrowed", lambda: True)
+    compact = wm_handlers.handle_working_memory_compact
+    append = wm_handlers.handle_working_memory_append
+    with pytest.raises(AuthInsufficientError, match="context.fetch"):
+        await compact(WorkingMemoryCompactInput(**_ident(), keep_tail_chars=20), label=UNLABELLED)
+    with pytest.raises(AuthInsufficientError, match="context.fetch"):
+        await append(
+            WorkingMemoryAppendInput(**_ident(), addition="extra " * 10, on_overflow="compact"),
+            label=UNLABELLED,
+        )
+    assert not ch.insert_calls
+    noop = await compact(
+        WorkingMemoryCompactInput(**_ident(), keep_tail_chars=320), label=UNLABELLED
+    )
+    fits = await append(
+        WorkingMemoryAppendInput(**_ident(), addition="short", on_overflow="compact"),
+        label=UNLABELLED,
+    )
+    assert noop.archived_chars == fits.archived_chars == 0
+    assert not ch.blobs

@@ -40,10 +40,15 @@ from server.core import (
 from server.core.ch import get_client, own_write_reads
 from server.core.datetimes import naive_utc_now as _now
 from server.core.datetimes import to_naive_utc
-from server.core.errors import BackendUnavailableError, DerivationPendingError, ValidationError
+from server.core.errors import (
+    AuthInsufficientError,
+    BackendUnavailableError,
+    DerivationPendingError,
+    ValidationError,
+)
 from server.core.label_scope import LabelScope
 from server.core.repo_base import _CHClient
-from server.identity.app.request_scope import request_scope
+from server.identity.app.request_scope import request_narrowed, request_scope
 from server.identity.domain.read_scope import row_in_read_scope
 from server.memory.api.models_context_offload import ContextFetchInput, ContextOffloadInput
 from server.memory.api.models_working_memory import (
@@ -923,6 +928,11 @@ async def _offload_slice(
     The block lease or row transaction is already released. This separate lease uses
     KeeperMap or Postgres rows and covers only the content key in this namespace.
     """
+    if request_narrowed():
+        raise AuthInsufficientError(
+            "Working memory compaction requires a namespace-scoped token to recover "
+            "archived text with context.fetch."
+        )
     _, blob_key = context_offload.content_key(archived_slice, archive_user=input.user_id)
     key = json.dumps([input.org, input.namespace, blob_key], separators=(",", ":")).encode()
     name = "working_memory_archive/" + hashlib.sha256(key).hexdigest() + "/0"

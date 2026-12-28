@@ -72,6 +72,10 @@ prefix, `target_text` archives the first exact match, and `keep_tail_chars` keep
 most that many characters at the end. If the block already fits the requested tail,
 the operation returns `archived_chars: 0` and leaves the block unchanged.
 
+Archiving requires a namespace-scoped token because recovering the text with
+`context.fetch` requires the same scope. A narrower token can still append when the
+addition fits or request compaction that leaves the block unchanged.
+
 The result names the archived text in `archived_blob_key`. Read it with `context.fetch`
 in the same namespace before `ttl_seconds` expires. The bookmark stays in the block
 after the archive expires. Set `on_overflow` to `compact` on `working_memory.append` to
