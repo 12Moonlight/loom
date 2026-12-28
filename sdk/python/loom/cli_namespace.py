@@ -202,7 +202,10 @@ _TAKEN_UP_NOTE = (
 # What `set` prints as the stored value of a field the `namespace.get` answer lacks.
 _NOT_SERVED = "(not served)"
 _GUIDE_UNDO = "undo available"
-_CATEGORY_UNDO = "no undo: corrected by registering it again"
+# When an applied category draft can be undone, and the operation that undoes it.
+_CATEGORY_UNDO_WHEN = "available while no memory is filed under it"
+_CATEGORY_UNDO = f"undo {_CATEGORY_UNDO_WHEN}"
+REMOVE_CATEGORY_OP = "namespace.remove_category"
 
 _LIST_DOC = """The namespaces you reach, and whether each is in your sessions.
 
@@ -337,11 +340,12 @@ replaces an entry and removes none, so it goes through `loom call namespace.regi
 Only a person changes `protected_prefixes`, `document_review`, `writer_proposals` or
 `memory_protection`. `--apply` asks for confirmation at the terminal. Without one it
 sends nothing and exits 2. `classification=restricted` is one too, and permanent: after
-it, a read or write needs a token that names the namespace and a direct grant of the
-caller's own, so grants that are not direct, tokens whose namespace claim is `*` and
-org-readable rules stop reaching it. The dry run prints that, with how many people hold
-a direct grant there (`grants.list`); `--apply` prints it again and asks the person to
-type the namespace's name, and any other answer sends nothing.
+it, a read or write needs a direct grant of the caller's own, and a token that names the
+namespace or the caller's own sign-in, so grants that are not direct, tokens whose
+namespace claim is `*` and org-readable rules stop reaching it. The dry run prints that,
+with how many people hold a direct grant there (`grants.list`); `--apply` prints it
+again and asks the person to type the namespace's name, and any other answer sends
+nothing.
 The namespace is the first argument and the org is `--org`: neither is a token.
 
 The attribution opt-out list is changed in two steps:
@@ -426,8 +430,9 @@ draft's reject instead, which registers the name tombstoned with what was drafte
 it is not drafted again; it takes `--only` and ontology drafts alone.
 
 The command applies at most 20 guide and category drafts in one call. A guide draft has
-an undo, which the result prints as the two calls to make; a category draft has none
-and is corrected by registering the category again. An ontology draft is undone with
+an undo, which the result prints as the two calls to make. A category draft has one
+while no memory is filed under the category, which the result prints as the
+`loom call namespace.remove_category` to run. An ontology draft is undone with
 `loom ontology`. Every other draft's line names the operation and the role that apply
 it.
 
@@ -1080,8 +1085,9 @@ async def _restrict_lines(agent: Any, namespace: str) -> list[str]:
     held = "500 or more" if page.get("truncated") else str(active)
     return [
         f"restricting {namespace} is permanent: no command or op returns it to standard",
-        f"after it, a read or write needs a token that names {namespace} and a direct grant "
-        f"of the caller's own: {held} people hold a direct grant here",
+        f"after it, a read or write needs a direct grant of the caller's own, and a token "
+        f"that names {namespace} or the caller's own sign-in: {held} people hold a direct "
+        "grant here",
         "grants that are not direct (group or inherited), tokens whose namespace claim is `*` "
         "and org-readable rules stop reaching it",
         "visibility becomes private, and the join policy approval unless it is closed or approval",
@@ -1168,7 +1174,8 @@ def _preview_lines(preview: Mapping[str, Any]) -> list[str]:
 
 def _label_lines(preview: Mapping[str, Any]) -> list[str]:
     """The counts of a default label or working_for change: who loses reach, the rows a
-    namespace taken out withholds, the admins who lose administration, and the caller."""
+    namespace taken out withholds, the admins who lose administration, what the bots a
+    working_for change names read in their runs for people, and the caller."""
 
     def n(key: str) -> int:
         return int(preview.get(key) or 0)
@@ -1190,6 +1197,14 @@ def _label_lines(preview: Mapping[str, Any]) -> list[str]:
         named = [str(a) for a in preview.get("admins_losing") or ()]
         more = f" (and {total - len(named)} more)" if total > len(named) else ""
         lines.append(f"Admins who lose its administration: {', '.join(named)}{more}")
+    if preview.get("working_for_rows") is not None:
+        capped = "+" if preview.get("working_for_delegators_capped") else ""
+        lines += [
+            f"Rows in this namespace: {n('working_for_rows')}",
+            f"Rows not written by these bots: {n('working_for_rows_not_by_named_bots')}",
+            "Delegators of these bots with no grant here: "
+            f"{n('working_for_delegators_without_grant')}{capped}",
+        ]
     if preview.get("caller_keeps") is False:
         lines.append("You lose reach to this namespace and its administration.")
     else:
@@ -1543,7 +1558,7 @@ def _chosen_lines(at: int, draft: Mapping[str, Any]) -> list[str]:
         f"  name      {_line(named.get('name', ''))}",
         f"  current   {_line(current or '(none)')}",
         f"  proposed  {_line(named.get('description', ''))}",
-        f"  {_CATEGORY_UNDO}",
+        f"  undo: {_CATEGORY_UNDO_WHEN}",
     ]
 
 
@@ -1561,14 +1576,38 @@ def _undo_line(undo: Mapping[str, Any]) -> str:
     )
 
 
+def _category_undo_line(
+    undo: Mapping[str, Any], draft: Mapping[str, Any], namespace: str, session: Sequence[str]
+) -> str:
+    """The call that removes the category an applied draft registered: the draft's name
+    at the digest the answer carries."""
+    sent = _how(draft).get("args")
+    fields = {
+        "namespace": namespace,
+        "name": str(sent.get("name") or "") if isinstance(sent, Mapping) else "",
+        "if_match_sha256": str(undo.get("if_match_sha256") or ""),
+    }
+    words = ["loom", "call", REMOVE_CATEGORY_OP, *(token(n, v) for n, v in fields.items())]
+    return f"undo: {cli_output.printed_command(words, session)}"
+
+
 def _results(answer: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     found = answer.get("results")
     return [r for r in found if isinstance(r, Mapping)] if isinstance(found, list) else []
 
 
-def render_applied(answer: Mapping[str, Any], namespace: str, chosen: Sequence[int]) -> str:
+def render_applied(
+    answer: Mapping[str, Any],
+    namespace: str,
+    chosen: Sequence[int],
+    drafts: Sequence[Mapping[str, Any]],
+    session: Sequence[str],
+) -> str:
     """What `namespace.tune_apply` did: the statuses it counts, in the server's words,
-    then one line a result in the order sent, under the draft's index in the file."""
+    then one line a result in the order sent, under the draft's index in the file, and
+    under an applied draft the undo its result names. `drafts` are the file's, which
+    `chosen` indexes from 1; `session` is the `--org`, `--server` and `--profile` this
+    command was given."""
     counted = [f"{answer[s]} {s}" for s in _STATUSES if (answer.get(s) or 0) > 0]
     lines = [f"{TUNE_APPLY_OP} for {_line(namespace)}: {', '.join(counted) or 'no result'}"]
     results = _results(answer)
@@ -1583,8 +1622,13 @@ def render_applied(answer: Mapping[str, Any], namespace: str, chosen: Sequence[i
         if code or detail:
             cells.append(_line(f"{code}: {detail}" if code and detail else code or detail))
         lines.append("  ".join(cells))
+        under = " " * (index + 6)
         if isinstance(undo := r.get("undo"), Mapping):
-            lines.append(f"{' ' * (index + 6)}{_undo_line(undo)}")
+            lines.append(f"{under}{_undo_line(undo)}")
+        if isinstance(removal := r.get("undo_category"), Mapping):
+            lines.append(
+                f"{under}{_category_undo_line(removal, drafts[at - 1], namespace, session)}"
+            )
     return "\n".join(lines)
 
 
@@ -1723,7 +1767,8 @@ def _applied(args: argparse.Namespace, drafts: Sequence[Mapping[str, Any]], sent
     if not args.json:
         lines = []
         if sent.answer is not None:
-            lines.append(render_applied(sent.answer, args.namespace, sent.applied))
+            session = cli_output.session_words(args)
+            lines.append(render_applied(sent.answer, args.namespace, sent.applied, drafts, session))
         lines += [
             _register_line(args, b, d) for b, d in zip(sent.registers, sent.registered, strict=True)
         ]

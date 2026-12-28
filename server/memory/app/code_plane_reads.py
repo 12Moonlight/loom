@@ -18,8 +18,10 @@ from server.code.domain.declaration import fingerprint_version
 from server.code.domain.draft_doc import Scope
 from server.code.domain.extract import bounded_parse
 from server.code.domain.lesson import copied_class
+from server.core import label_scope
 from server.core.background import gather_or_cancel
 from server.core.hashing import hash_text
+from server.core.per_item_scope import Rows
 from server.identity.app.request_scope import request_narrowed
 from server.identity.domain.read_scope import ReadFilters
 from server.llm import endpoint_posture
@@ -148,7 +150,9 @@ async def lessons_for_symbol(
             links, here, on_trunk=on_trunk, require_fingerprint=bool(fresh_at_commit)
         )
     if fresh_at_commit:
-        matched = [entry for entry in matched if entry[1] == "fresh"]
+        matched = _verified_matches(matched)
+        if not matched:
+            return []
     # a memory's state is that of its first matched link, as the ranking below reads it
     states: dict[str, str] = {}
     for a, state, _ in matched:
@@ -201,7 +205,10 @@ async def lessons_for_symbol(
         org,
         [row for _, row, _ in ranked],
         local_code_changes=local_code_changes,
+        verified_at=(code_namespace, fresh_at_commit) if fresh_at_commit else None,
         unchecked=trunk_only,  # the branch's files were not read: trunk's check is not theirs
+        # A definition comparison applies only to the namespace the whole read addresses.
+        namespace=namespaces[0] if fresh_at_commit and len(namespaces) == 1 else "",
     )
     return [
         lesson | {"use_guidance": row["use_guidance"].model_dump()} for _, row, lesson in ranked
@@ -255,7 +262,12 @@ def lesson_tokens(lesson: Mapping[str, Any]) -> int:
 def fit_symbol_lessons(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep whole lesson rows within the configured aggregate budget, the changed code they
     name last (`fit_dependencies`)."""
-    budget = settings.code_result_lessons_tokens
+    return fit_lessons(rows, settings.code_result_lessons_tokens)
+
+
+def fit_lessons(rows: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
+    """The lesson rows that fit `budget` estimated tokens (0: no cap), in order, each whole,
+    the changed code they name last (`fit_dependencies`)."""
     if not budget:
         return rows
     kept: list[dict[str, Any]] = []
@@ -410,7 +422,13 @@ async def decisions_in_scope(org: str, trunk: str, *, scope: Scope, limit: int) 
     """The decisions of the trunk code namespace `trunk` that name a file of `scope` and
     that the team still pursues, as a public document may show them: the decided ones with
     their active record's text, and a count of the undecided ones. The two are separate
-    reads, so neither cuts the other."""
+    reads, so neither cuts the other. A drafted document reaches readers no item's list
+    was checked for, so no row whose label carries items is read."""
+    with label_scope.per_item_ceiling(Rows.NONE):
+        return await _decisions_in_scope(org, trunk, scope=scope, limit=limit)
+
+
+async def _decisions_in_scope(org: str, trunk: str, *, scope: Scope, limit: int) -> ScopeDecisions:
     from server.memory.app.decisions import parse_record_json
     from server.memory.app.for_file import current_file_rows
 
@@ -506,6 +524,18 @@ async def _parse_link_source[T](read: Awaitable[T]) -> T:
     if lock_wait.gave_up:
         raise TimeoutError
     return result
+
+
+def _verified_matches(
+    matched: list[tuple[LinkRow, str, str]],
+) -> list[tuple[LinkRow, str, str]]:
+    """Check every matching link before a branch or a permission check hides its marks."""
+    blocked = {
+        link["memory_id"]
+        for link, state, _ in matched
+        if state != "fresh" or link["deps_changed"] or link["deps_more"]
+    }
+    return [entry for entry in matched if entry[0]["memory_id"] not in blocked]
 
 
 def _matched(

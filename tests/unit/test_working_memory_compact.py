@@ -583,6 +583,11 @@ async def test_compact_and_overflow_append_refuse_labelled_content_without_writi
     async def fake_record_write(org: str, ns: str, label_set: LabelSet, *, actor: str = "") -> None:
         return None
 
+    async def namespace_only(org: str, shadow: str, label_set: int) -> tuple[int, tuple[Any, ...]]:
+        assert (org, shadow, label_set) == ("o", shadow_ns, 12345)
+        return 0, ()
+
+    monkeypatch.setattr(app_labels, "items_of_set", namespace_only)
     monkeypatch.setattr(label_scope, "scope", allow_all_scope)
     monkeypatch.setattr(app_labels, "record_write", fake_record_write)
 
@@ -1154,3 +1159,59 @@ async def test_ordinary_offload_cannot_shorten_committed_archive(monkeypatch, po
     assert after.expires_at == before.expires_at
     assert ch.blobs["o", "n", key] == archive
     assert await context_offload.handle_context_fetch(custom_request) == custom_before
+
+
+@pytest.mark.parametrize("postgres", [False, True])
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.asyncio
+async def test_compaction_refuses_a_settled_item_only_label_before_archiving(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool, append: bool
+) -> None:
+    from server.core import label_scope, naming
+
+    ch = StubCH()
+    _patch_ch(monkeypatch, ch)
+    shadow = naming.shadow_of("n")
+    head = _head_row(
+        "sensitive " * 30,
+        char_limit=320,
+        namespace=shadow,
+        label_set_id=43,
+        input_namespaces=[],
+        reach_removed=[],
+        derived_from_run="",
+    )
+    ch.block_rows = [[head]]
+    monkeypatch.setattr(wm_handlers.pg, "enabled", lambda: postgres)
+
+    async def scope(*_args: Any, **_kwargs: Any) -> Any:
+        return label_scope.LabelScope(
+            targets=("n",), shadows={shadow: (43,)}, per_item={shadow: {43}}
+        )
+
+    async def write(identity: Any, key: str, decide: Any, **kwargs: Any) -> Any:
+        return decide([head])
+
+    async def settle(org: str, stored: LabelSet, row: Any, *, ctx: Any) -> LabelSet:
+        assert row["label_set_id"] == 43 and not stored.entries
+        return LabelSet((), (), "person", "person", item_set_id=9)
+
+    async def forbidden(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("an item-restricted block reached the archive")
+
+    monkeypatch.setattr(label_scope, "scope", scope)
+    monkeypatch.setattr(pg_working_memory, "write", write)
+    monkeypatch.setattr(labels, "with_revised_items", settle)
+    monkeypatch.setattr(wm_handlers, "_offload_slice", forbidden)
+    with pytest.raises(HTTPException) as denied:
+        if append:
+            await wm_handlers.handle_working_memory_append(
+                WorkingMemoryAppendInput(**_ident(), addition="extra " * 10, on_overflow="compact"),
+                label=UNLABELLED,
+            )
+        else:
+            await wm_handlers.handle_working_memory_compact(
+                WorkingMemoryCompactInput(**_ident(), keep_tail_chars=20), label=UNLABELLED
+            )
+    assert denied.value.detail["code"] == "LABELLED_COMPACTION_UNSUPPORTED"
+    assert not ch.insert_calls

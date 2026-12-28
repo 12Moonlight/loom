@@ -35,15 +35,12 @@ from server.core.background import create_deferred_task
 from server.core.datetimes import iso_utc_ms
 from server.core.error_summary import error_summary
 from server.core.errors import (
-    BackendUnavailableError,
     GovernanceOutboxUnavailable,
     HoldsUnreadableError,
-    OverloadedError,
     caller_text,
 )
 from server.core.governance_fields import FiledOn
 from server.core.naming import is_mirror_name
-from server.core.pg import PostgresUnavailableError
 from server.erasure.api.erasure import (
     CopyReachedOut,
     ErasureRequestInput,
@@ -51,7 +48,7 @@ from server.erasure.api.erasure import (
     _ErasureStepResult,
 )
 from server.erasure.app import backends as erasure_backends
-from server.erasure.app import speaker_saga
+from server.erasure.app import label_reach, owner_notices, speaker_saga
 from server.erasure.app.backends import ErasureBackendError, ExternalEraseBackend, StubBackend
 from server.erasure.app.saga_steps import (
     DOCUMENT_PEOPLE_STEP,
@@ -108,15 +105,10 @@ log = logging.getLogger(__name__)
 # and a person's steps delete none, so their receipts name no bucket copy.
 _ORIGINALS_SCOPES = frozenset({"namespace", "user_id"})
 
-# Failures of the moment (a store that refused or timed out, a busy lease): one
-# warning line, no traceback.
-_TRANSIENT_FAILURES = (
-    ErasureBackendError,
-    BackendUnavailableError,
-    PostgresUnavailableError,
-    OverloadedError,
-    HoldsUnreadableError,
-)
+# Failures of the moment (an erasure backend that failed or timed out, a store that cannot
+# answer now or a busy lease, as `pg.STORE_NOT_NOW` lists them, legal holds that could not
+# be read): one warning line, no traceback.
+_TRANSIENT_FAILURES = (ErasureBackendError, *pg.STORE_NOT_NOW, HoldsUnreadableError)
 
 
 def _gives_back_attempt(e: BaseException) -> bool:
@@ -137,7 +129,10 @@ def _gives_back_attempt(e: BaseException) -> bool:
     policy read, so no new one appears. Nor does a step that could not read the legal
     holds of its scope (`HoldsUnreadableError`): an outage never abandons a deletion. Nor
     does a user saga's hypothesis status step that waits for another unfinished erasure
-    (`kind_status.WaitsForErasure`): no erasure's steps wait for it, so that one ends."""
+    (`kind_status.WaitsForErasure`): no erasure's steps wait for it, so that one ends. A
+    step whose rows still wait for mutations on their table once its wait ran out
+    (`MutationsAhead`) counts: such a mutation may keep failing, and other writers'
+    may never leave the table idle."""
     cause = getattr(e, "cause", None)
     if isinstance(cause, StepClaimBusy) and cause.by_erasure:
         return True
@@ -415,8 +410,10 @@ async def begin_erasure(
     already passed the transport's ADMIN gate on the namespace it retires, and
     `code.repo.remove_all` checks ADMIN on each branch's namespace. `erasure_id`:
     an id the caller generated to name the saga before it exists (a removal request
-    taken for it), else a new one. `detail`: the ledger row's first `detail` (a speaker
-    saga's, `speaker_saga.registered_detail`)."""
+    taken for it), else a new one. `detail`: the ledger row's first `detail`: a speaker
+    saga's (`speaker_saga.registered_detail`), or a namespace erasure's reach plan over the
+    rows other namespaces hold labelled with an erased name (`label_reach.plan_detail`),
+    which the saga's `label_reached.erase` step reads."""
     # A CLI process configured for another deployment's Postgres is refused here,
     # before the ledger row a recovery worker would later run.
     await pg.verify_deployment()
@@ -711,16 +708,21 @@ async def _handed_off(run: _Run) -> ErasureRequestOutput:
     return _in_progress(run)
 
 
-# The steps with a Postgres side: the authority's own, the replay answers' (a cache with
-# a Postgres copy) and the attribution opt-out adder's (the registry row it rewrites is a
-# head), which a Postgres restore undoes, and a speaker saga's that write through the
-# memory and knowledge funnels (`speaker.suppress` is ClickHouse only). A saga of either
-# authority runs the two named here, and neither marks the ledger row. A run again of an
-# abandoned saga runs those its ledger row does not record (`_run_steps`); a reconcile
-# after a restore replays them or takes them off a checkpoint (`erasure.app.replay`).
+# The steps with a Postgres side: the authority's own, the replay answers' (a cache with a
+# Postgres copy), the attribution opt-out adder's (the registry row it rewrites is a head)
+# and the label reach's (the heads of other namespaces labelled with an erased name), which
+# a Postgres restore undoes, and a speaker saga's that write through the memory and
+# knowledge funnels or delete the runs' reads Postgres holds (`speaker.pg_reads`;
+# `speaker.suppress` writes in ClickHouse only, and `speaker.receipts` deletes there, whose one
+# Postgres write is the watermark move). Sagas of either authority run `idempotency.delete`,
+# `namespaces.forget_optout_adder` and `label_reach.STEP`, and none of the three marks the
+# ledger row: each runs again after a restore of either store, the label reach's
+# ClickHouse half finding what it took gone. A run again of an abandoned saga runs
+# those its ledger row does not record (`_run_steps`); a reconcile after a restore replays
+# them or takes them off a checkpoint (`erasure.app.replay`).
 PG_STEPS = (
     PG_ONLY_STEPS
-    | {"idempotency.delete", "namespaces.forget_optout_adder"}
+    | {"idempotency.delete", "namespaces.forget_optout_adder", label_reach.STEP}
     | speaker_saga.SPEAKER_PG_STEPS
 )
 
@@ -733,8 +735,8 @@ async def _run_steps(run: _Run, residue: Mapping[str, Any] | str | None) -> Exce
     if run.resumes_abandoned and pg.enabled():
         # The erasure's record before this run's first write. Then the marks: a Postgres
         # step commits its mark with its writes or after its last one, before a checkpoint
-        # names it, so one the ledger row does not record runs in this run, as do the two
-        # that mark nothing.
+        # names it, so one the ledger row does not record runs in this run, as do those
+        # of `PG_STEPS` that mark nothing.
         await record_erasure_again(input, erasure_id, row["actor"])
         run.completed -= PG_STEPS - await erasure_pg_ledger.pg_steps(input.org, erasure_id)
     if pg.enabled():
@@ -1328,7 +1330,13 @@ async def _record_waits(
     org: str, scope_type: str, scope: str | Sequence[str], row: RequestRow
 ) -> int:
     stored = str(row.get("scope_type") or scope_type)
-    return await record_held_waits(org, stored, scope, erasure_id=str(row.get("id") or ""))
+    return await record_held_waits(
+        org,
+        stored,
+        scope,
+        erasure_id=str(row.get("id") or ""),
+        reference=str(row.get("reference") or ""),
+    )
 
 
 async def _saga_namespace(
@@ -1361,13 +1369,30 @@ async def _saga_namespace(
 
         return run
 
-    for name, fn in authority_steps(NAMESPACE_STEPS):
-        if name == MEDIA_JOBS_CUT and name not in completed and completed & JOB_DELETE_STEPS:
-            continue  # resumed past the jobs' delete: no count rather than a false 0
-        if name in DOCUMENT_STEPS and name != "chunk_vectors.drop":
-            await _step(name, _marked, _held(fn))
-        else:
-            await _step(name, _marked, fn)
+    # Before the sources retire: what each table and push source's owner is told.
+    await _step(
+        owner_notices.CAPTURE_STEP,
+        _marked,
+        lambda o, scope: owner_notices.capture_namespace(o, scope, row),
+    )
+    with label_reach.request_scope(row):
+        for name, fn in authority_steps(NAMESPACE_STEPS):
+            if name == MEDIA_JOBS_CUT and name not in completed and completed & JOB_DELETE_STEPS:
+                continue  # resumed past the jobs' delete: no count rather than a false 0
+            if name in DOCUMENT_STEPS and name != "chunk_vectors.drop":
+                await _step(name, _marked, _held(fn))
+            else:
+                await _step(name, _marked, fn)
+    # Once Loom's own deletes are done, the outbox's among them: each owner told, and what
+    # was sent checkpointed even when the call's deadline stops the step. The external
+    # backends below hold no source copies.
+    await _step(
+        owner_notices.NOTIFY_STEP,
+        owner_notices.notify_namespace,
+        org,
+        row,
+        lambda: _checkpoint_running(row, completed),
+    )
 
     # External backends fail closed — see _saga_user_id. A namespace_list erasure may
     # run loom-only (`external=false`): the backends erase per namespace — Langfuse
@@ -1439,6 +1464,9 @@ async def _saga_speaker(
         steps: list[tuple[str, Callable[[], Awaitable[int]]]] = [
             (name, functools.partial(fn, run)) for name, fn in speaker_saga.SPEAKER_STEPS
         ]
+        # Once its documents are rewritten and removed: each owner told.
+        steps.append((owner_notices.CAPTURE_STEP, lambda: owner_notices.capture_speaker(run)))
+        steps.append((owner_notices.NOTIFY_STEP, lambda: owner_notices.notify_speaker(run)))
         steps.append(("verify.residue", lambda: speaker_saga.step_verify(run, verify)))
         async with speaker_saga.beating(save):
             for name, fn in steps:

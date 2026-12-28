@@ -19,7 +19,7 @@ DEFAULT_CHAR_LIMIT = 4096
 
 def _label_fields(
     payload: dict[str, Any],
-    derived_from_run: str | None,
+    derived_from_run: str,
     labels: list[str] | None,
     derived_from_complete: bool,
 ) -> None:
@@ -84,7 +84,7 @@ class WorkingMemoryClient:
         session_id: str | None = None,
         run_id: str | None = None,
         agent_id: str | None = None,
-        derived_from_run: str | None = None,
+        derived_from_run: str = "",
         labels: list[str] | None = None,
         derived_from_complete: bool = False,
     ) -> dict[str, Any]:
@@ -117,7 +117,7 @@ class WorkingMemoryClient:
         session_id: str | None = None,
         run_id: str | None = None,
         agent_id: str | None = None,
-        derived_from_run: str | None = None,
+        derived_from_run: str = "",
         labels: list[str] | None = None,
         derived_from_complete: bool = False,
     ) -> dict[str, Any]:
@@ -156,9 +156,6 @@ class WorkingMemoryClient:
         session_id: str | None = None,
         run_id: str | None = None,
         agent_id: str | None = None,
-        derived_from_run: str | None = None,
-        labels: list[str] | None = None,
-        derived_from_complete: bool = False,
     ) -> dict[str, Any]:
         payload = self._payload(
             user_id=user_id,
@@ -177,7 +174,6 @@ class WorkingMemoryClient:
             payload["summary"] = summary
         if ttl_seconds is not None:
             payload["ttl_seconds"] = ttl_seconds
-        _label_fields(payload, derived_from_run, labels, derived_from_complete)
         return await self._agent.transport.post("/v1/working_memory.compact", payload)
 
     async def replace(
@@ -190,7 +186,7 @@ class WorkingMemoryClient:
         session_id: str | None = None,
         run_id: str | None = None,
         agent_id: str | None = None,
-        derived_from_run: str | None = None,
+        derived_from_run: str = "",
         labels: list[str] | None = None,
         derived_from_complete: bool = False,
     ) -> dict[str, Any]:

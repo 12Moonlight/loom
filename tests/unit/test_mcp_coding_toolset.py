@@ -169,6 +169,7 @@ def test_coding_roster_is_the_six_memory_verbs_plus_the_code_tools():
         "assistant",
         "all",
         "context",
+        "recall",
     )
     assert CURATED_TOOLSETS == {"core", "coding", "atomic", "tasks", "tracker", "context"}
 
@@ -322,12 +323,13 @@ def test_activation_triggers_are_one_list_on_both_tiers():
         "Do NOT call for general knowledge",
     ):
         assert must in coding_s["description"], must
-    # The same schema less the date window, the every-tag and excluded-tag filters, the
-    # section options, the live deadline, the reply shaping, the linked items and the facet
-    # options, which the coding listing does not list.
+    # The same schema less the date window, the entity type, the every-tag and excluded-tag
+    # filters, the section options, the live deadline, the reply shaping, the linked items
+    # and the facet options, which the coding listing does not list.
     unlisted = (
         "since",
         "until",
+        "entity_type",
         "tags_every",
         "exclude_tags",
         "sections",
@@ -504,6 +506,7 @@ def test_coding_profiles_load_source_tools_upfront(monkeypatch, profile) -> None
     assert "name" not in schema.get("required", [])
     assert {"name", "names", "clues"} <= schema["properties"].keys()
     assert schema["properties"]["include_related_source"]["default"] is True
+    assert schema["properties"]["token_budget"]["default"] == 0
     assert "Batch exact `names` or declaration `clues`" in edit["description"]
     assert edit["annotations"]["readOnlyHint"]
     grep = next(tool for tool in tools if tool["name"] == "loom_code_grep")

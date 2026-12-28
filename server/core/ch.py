@@ -21,7 +21,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Set
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC
 from importlib.metadata import PackageNotFoundError, version
 from types import FrameType
 from typing import Any, Final, cast
@@ -64,8 +64,9 @@ from server.core.ch_params import encodes
 from server.core.ch_request_cost import note_result_summary, request_query_id
 from server.core.ch_schema_guard import guard_pending_schema
 from server.core.ch_statement_text import capture_statement, statement_digest, statement_shape
-from server.core.ch_target import connection_kwargs
+from server.core.ch_target import ch_secure, connection_kwargs
 from server.core.ch_writes import dedup_settings, insert_dedup_token
+from server.core.datetimes import as_utc_instant
 from server.core.errors import BackendUnavailableError, OverloadedError, ValidationError
 from server.core.slots import acquire_slot
 from server.core.sql_comments import LEADING_COMMENTS
@@ -120,7 +121,8 @@ async def _guard_statement(
     return extra
 
 
-_QUERY_TAG_MAX = 120
+# not a setting: room for the longest op name, a kept 64-character request id, two steps
+_QUERY_TAG_MAX = 200
 
 
 def set_query_tag(tag: str) -> None:
@@ -143,11 +145,17 @@ def query_tag(tag: str) -> Iterator[None]:
         query_tag_var.reset(token)
 
 
+def step_tag(step: str) -> str:
+    """The current tag with `step` after it, so the query log tells a step's statements from
+    the rest of its request, and the operation and the request id stay first, where
+    `insights.store.usage_measures` reads them. Past `_QUERY_TAG_MAX` the current tag loses
+    its end rather than `step` its name, which a reader matches whole."""
+    head = current_query_tag()[: max(0, _QUERY_TAG_MAX - len(step) - 1)]
+    return f"{head} {step}".lstrip()
+
+
 def query_step_tag(step: str) -> AbstractContextManager[None]:
-    """`query_tag` with `step` after the current tag, for the block only: the query log
-    tells a step's statements from the rest of its request, and the operation and the
-    request id stay first, where `insights.store.usage_measures` reads them."""
-    return query_tag(f"{current_query_tag()} {step}".lstrip())
+    return query_tag(step_tag(step))
 
 
 # The ClickHouse `quota_key` of the current read: `<org>:<subject>` for a verified
@@ -682,6 +690,22 @@ def _check_attempt() -> None:
         check()
 
 
+_read_attempt_checks: ContextVar[tuple[Callable[[], None], ...]] = ContextVar(
+    "ch_read_attempt_checks", default=()
+)
+
+
+@contextmanager
+def checked_read_attempts(check: Callable[[], None]) -> Iterator[None]:
+    """Check each read attempt, including retries, before sending it to the driver.
+    Outer checks run first. Shared work runs outside the caller's read budget."""
+    token = _read_attempt_checks.set((*_read_attempt_checks.get(), check))
+    try:
+        yield
+    finally:
+        _read_attempt_checks.reset(token)
+
+
 @dataclass
 class WriteAttempts:
     """The attempts of the inserts and statements of a `write_attempts` block, reads
@@ -1084,7 +1108,7 @@ def bulk_share() -> Iterator[None]:
 
 def shared_context() -> Context:
     """A copy of the current context without its `best_effort()`, `bulk_share()` or
-    `stops_when_cut()` block, its search's scan slot account (`scan_slots.counting`) or its
+    `stops_when_cut()` block, its read checks, its scan slot account (`scan_slots.counting`) or its
     search leg run (`leg_work.search_leg`), for a task whose work outlives the block or is
     shared beyond it: a load other requests join, a deferred write. Its statements hold
     none of a best-effort claim's slots, are never refused for them and keep no deadline of
@@ -1095,6 +1119,7 @@ def shared_context() -> Context:
     ctx.run(_best_effort_var.set, None)
     ctx.run(_bulk_share_var.set, False)
     ctx.run(_stops_when_cut_var.set, False)
+    ctx.run(_read_attempt_checks.set, ())
     ctx.run(scan_slots.ACCOUNT.set, None)
     ctx.run(leg_work.RUN.set, None)
     return ctx
@@ -1104,12 +1129,13 @@ def shared_context() -> Context:
 def shared_work() -> Iterator[None]:
     """`shared_context()` for work awaited inline: a fill of a process-wide cache or
     snapshot, whose answer every request reads. Its statements run outside the
-    `best_effort()`, `bulk_share()` and `stops_when_cut()` blocks, the search's scan slot
-    account and its leg run, so a refusal is never kept as everyone's answer, the fill never
+    `best_effort()`, `bulk_share()` and `stops_when_cut()` blocks, read checks, scan slot
+    account and search leg, so a refusal is never kept as everyone's answer, the fill never
     queues behind one request's share or slot, and its cost is charged to no search's leg."""
     token = _best_effort_var.set(None)
     share_token = _bulk_share_var.set(False)
     cut_token = _stops_when_cut_var.set(False)
+    checks_token = _read_attempt_checks.set(())
     account_token = scan_slots.ACCOUNT.set(None)
     leg_token = leg_work.RUN.set(None)
     try:
@@ -1117,6 +1143,7 @@ def shared_work() -> Iterator[None]:
     finally:
         leg_work.RUN.reset(leg_token)
         scan_slots.ACCOUNT.reset(account_token)
+        _read_attempt_checks.reset(checks_token)
         _stops_when_cut_var.reset(cut_token)
         _bulk_share_var.reset(share_token)
         _best_effort_var.reset(token)
@@ -1495,24 +1522,8 @@ def _insert_data(
         timed = [i for i, t in enumerate(type_names) if "DateTime" in t]
     for i in timed:
         for values in data:
-            values[i] = _as_utc_instant(values[i])
+            values[i] = as_utc_instant(values[i])
     return data
-
-
-# What a list or tuple must hold before it is rebuilt: a datetime, or a container
-# that may hold one. A vector (a long list of floats) is passed through as it is.
-_NESTED = (datetime, list, tuple, dict)
-
-
-def _as_utc_instant(value: Any) -> Any:
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=UTC)
-    if isinstance(value, list | tuple) and any(isinstance(v, _NESTED) for v in value):
-        marked = [_as_utc_instant(v) for v in value]
-        return marked if isinstance(value, list) else tuple(marked)
-    if isinstance(value, dict):
-        return {_as_utc_instant(k): _as_utc_instant(v) for k, v in value.items()}
-    return value
 
 
 class QueryVector(list[float]):
@@ -1708,6 +1719,8 @@ class CHClient:
     _reconnect_lock: asyncio.Lock
     _coordination_idle: list[_CoordinationTransport]
     _disconnecting: bool
+    # The database the governance guard names an unqualified table of a statement in.
+    journal_database = "loom"
 
     def __init__(self) -> None:
         self._client: AsyncClient | None = None
@@ -1898,6 +1911,12 @@ class CHClient:
             return session.channel
         return self.client
 
+    def _statement_settings(
+        self, sql: str, extra: dict[str, Any] | None = None, cls: str | None = None
+    ) -> dict[str, Any]:
+        """The settings one statement of this client sends (`statement_settings`)."""
+        return statement_settings(sql, extra, cls)
+
     @property
     def generation(self) -> int:
         self._ensure_state()
@@ -1948,6 +1967,9 @@ class CHClient:
         generation it started on and, unless the statement is a read, in each
         `write_attempts` block around it."""
         global _POOL_TIMEOUTS_TOTAL
+        if cls == "read":
+            for check in _read_attempt_checks.get():
+                check()
         _count_attempt(cls)
         gen = int(self._generation)
         self._inflight[gen] = self._inflight.get(gen, 0) + 1
@@ -2236,7 +2258,7 @@ class CHClient:
             res = await self._statement_client().query(
                 sql,
                 parameters=bound,
-                settings=statement_settings(sql, settings, cls="read"),
+                settings=self._statement_settings(sql, settings, cls="read"),
                 **payload,
                 **_reader_auth(),
             )
@@ -2291,7 +2313,7 @@ class CHClient:
             return await self._statement_client().raw_query(
                 sql,
                 parameters=bound,
-                settings=statement_settings(sql, settings, cls="read"),
+                settings=self._statement_settings(sql, settings, cls="read"),
                 **_reader_auth(),
             )
 
@@ -2325,7 +2347,7 @@ class CHClient:
             stream = await client.raw_stream(
                 sql,
                 parameters=bound,
-                settings=statement_settings(sql, settings, cls="read"),
+                settings=self._statement_settings(sql, settings, cls="read"),
                 **_reader_auth(),
             )
             # Held before `_bounded` drops its count, so the client is never
@@ -2342,10 +2364,14 @@ class CHClient:
             async with stream:
                 yield stream
         finally:
+            # Every count is dropped before the first await: a cancelled close leaves none.
             for gen in held:
                 self._inflight[gen] = self._inflight.get(gen, 1) - 1
-                await self._retire_if_done(gen)
-            self._stream_slots.release()
+            try:
+                for gen in held:
+                    await self._retire_if_done(gen)
+            finally:
+                self._stream_slots.release()
 
     async def execute(
         self,
@@ -2382,7 +2408,7 @@ class CHClient:
         settings = await _guard_statement(sql, None, settings)
         from server.core import governance_journal
 
-        governance_journal.observe_statement(sql)
+        governance_journal.observe_statement(sql, self.journal_database)
         cls = statement_class(sql)
         inserts = _leading_keyword(sql) == "INSERT"
         extra: dict[str, Any] | None = dict(settings) if settings else None
@@ -2411,14 +2437,14 @@ class CHClient:
                 await self._statement_client().raw_query(
                     sql,
                     parameters=bound,
-                    settings=statement_settings(sql, extra, cls=cls),
+                    settings=self._statement_settings(sql, extra, cls=cls),
                     **payload,
                 )
                 return 0
             res = await self._statement_client().command(
                 sql,
                 parameters=bound,
-                settings=statement_settings(sql, extra, cls=cls),
+                settings=self._statement_settings(sql, extra, cls=cls),
                 **payload,
             )
             note_result_summary(res)
@@ -2464,7 +2490,7 @@ class CHClient:
         settings = await _guard_statement("", table, settings)
         from server.core import governance_journal
 
-        governance_journal.observe_insert(table, rows)
+        governance_journal.observe_insert(table, rows, self.journal_database)
         # Refused before the reads and the bookkeeping it makes for the rows; each attempt
         # checks again.
         write_deadline.check("a ClickHouse insert")
@@ -2521,10 +2547,14 @@ class CHClient:
         sized = {c: len(rows[i][c]) for i, c in padded}
         placeholders.unpad(rows, padded)
         await codes_state.refuse_on_fresh_widths(table, rows, since=refused_at)
-        placeholders.pad_rows(table, rows)
+        again = placeholders.pad_rows(table, rows)
         # Compare with the lengths the refused attempt sent, not the reading
-        # before it: a background probe may have published the new width mid-insert.
-        if all(codes_state.stored_width(table, c) == n for c, n in sized.items()):
+        # before it: a background probe may have published the new width mid-insert. A
+        # table padded only once its coded width is read (`placeholders.PAD_WHEN_CODED`)
+        # sent its empty vectors unpadded before that reading.
+        if len(again) <= len(padded) and all(
+            codes_state.stored_width(table, c) == n for c, n in sized.items()
+        ):
             raise refused  # the fresh reading does not explain it
         await self._insert_rows(table, rows, settings, required_columns)
 
@@ -2788,7 +2818,9 @@ class CHClient:
             sql = f"DESCRIBE TABLE {table}"
 
             async def _d() -> Any:
-                res = await self.client.query(sql, settings=statement_settings(sql, cls="read"))
+                res = await self.client.query(
+                    sql, settings=self._statement_settings(sql, cls="read")
+                )
                 note_result_summary(res)
                 return res
 
@@ -3000,6 +3032,94 @@ class AnalystCHClient(CHClient):
             except Exception as e:
                 self._failed_connects += 1
                 raise BackendUnavailableError(_ANALYST_UNREACHABLE) from e
+
+
+_SHARD_UNREACHABLE = "a content shard's ClickHouse service did not answer; retry shortly"
+# What every statement on a content shard sends: what it reads decides what a read serves.
+_SHARD_SETTINGS: Final = {**decision_settings(), "select_sequential_consistency": 1}
+
+
+class ContentShardClient(CHClient):
+    """The client of one content shard: its database on a service of its warehouse,
+    `host:port`, reached with the deployment's ClickHouse credentials. Statements keep
+    Loom's settings, guards, query tags and quota key
+    (docs/architecture/content-directory.md). Every statement on a shard decides what a
+    read serves, so each runs with the decision settings and under sequential consistency,
+    whatever its own settings or its traffic class's say
+    (docs/architecture/content-shards.md)."""
+
+    # The census names a shard's tables `content.<table>`, whichever shard holds them.
+    journal_database = "content"
+
+    def __init__(self, host: str, port: int, database: str) -> None:
+        super().__init__()
+        self._shard_connection = {
+            **connection_kwargs(database=database),
+            "host": host,
+            "port": port,
+            "secure": ch_secure(port=port),
+        }
+        self._failed_connects = 0
+
+    def _statement_settings(
+        self, sql: str, extra: dict[str, Any] | None = None, cls: str | None = None
+    ) -> dict[str, Any]:
+        # Over the statement's own settings and its traffic class's, which the driver would
+        # otherwise send in place of the client settings `connect` sets.
+        return {**super()._statement_settings(sql, extra, cls), **_SHARD_SETTINGS}
+
+    async def connect(self) -> None:
+        # No schema or vector probe: a shard's tables are the content set's, not Loom's.
+        limit = int(settings.ch_pool_maxsize)
+        client = await _make_driver(self._shard_connection, connector_limit=limit)
+        # Inserts, and the statements the driver sends itself, carry them from here.
+        for name, value in _SHARD_SETTINGS.items():
+            client.set_client_setting(name, value)
+        self._client = client
+        self._connection_config = self._shard_connection
+        self._disconnecting = False
+
+    async def connect_once(self) -> None:
+        """Connect unless connected; a failed connect answers 503, and so does every caller
+        queued behind it."""
+        failed = self._failed_connects
+        async with self._reconnect_lock:
+            if self.connected:
+                return
+            if self._failed_connects != failed:
+                raise BackendUnavailableError(_SHARD_UNREACHABLE)
+            try:
+                await self.connect()
+            except Exception as e:
+                self._failed_connects += 1
+                raise BackendUnavailableError(_SHARD_UNREACHABLE) from e
+
+
+# One client per (service endpoint, database) this process reached, which the registry's
+# services and shards bound: a change of a warehouse's services adds the new endpoint's, and
+# the old one's stays open until shutdown. A single-service warehouse's writes and searches
+# share one client.
+_content_shards: dict[tuple[str, int, str], ContentShardClient] = {}
+
+
+async def content_shard_client(host: str, port: int, database: str) -> ContentShardClient:
+    """The client of `database` on the service at `host:port`, connected on first use."""
+    key = (host, port, database)
+    client = _content_shards.get(key)
+    if client is None:
+        client = _content_shards[key] = ContentShardClient(host, port, database)
+    if not client.connected:
+        await client.connect_once()
+    return client
+
+
+async def disconnect_content_shard_clients() -> None:
+    """Close every content shard client at shutdown."""
+    clients = list(_content_shards.values())
+    _content_shards.clear()
+    for client in clients:
+        if client.connected:
+            await client.disconnect()
 
 
 def describe_cache_clear() -> None:

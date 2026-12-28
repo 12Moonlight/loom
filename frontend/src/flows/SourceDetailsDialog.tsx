@@ -13,6 +13,7 @@ import {
   letInConfirm,
   letInLabel,
   SIGN_IN_TO_EXCLUDE,
+  takesUnfurl,
   waitingChannels,
   type ExtractorListing,
   type KnowledgeSourceChannel,
@@ -43,6 +44,7 @@ const SourcePrivacyDialog = lazy(() =>
   import("./SourcePrivacyDialog").then((m) => ({ default: m.SourcePrivacyDialog })),
 );
 const SourceCardDialog = lazy(() => import("./SourceCardDialog").then((m) => ({ default: m.SourceCardDialog })));
+const UnfurlLinksDialog = lazy(() => import("./UnfurlLinksDialog").then((m) => ({ default: m.UnfurlLinksDialog })));
 
 /** A button's key among the dialog's exclusion buttons: what it does and to which address. */
 function buttonKey(action: ExclusionAction, uri: string): string {
@@ -64,9 +66,9 @@ function DetailSection({ id, section, children }: { id: string; section: SourceS
  *  Every reader of its place sees Overview (its settings, last sync and the documents it
  *  wrote) and Coverage (how much of it Loom has read); the place's administrator also sees
  *  Contract, Access (who reads its copies, its retention, and what it excludes), Content
- *  (the files a required regression suite holds, with the cases of their text) and Jobs
- *  (the backfill a profile change started, which it cancels and resumes, and a chat
- *  source's history imports, which it stops and undoes).
+ *  (its decision mining, and the files a required regression suite holds, with the cases
+ *  of their text) and Jobs (the backfill a profile change started, which it cancels and
+ *  resumes, and a chat source's history imports, which it stops and undoes).
  *  Access also shows to a caller who may change an assigned source's exclusion list (the
  *  subject that assigned it, a platform administrator). A section a caller does not see is
  *  not drawn. A source assigned to a worker subject shows who syncs it, what it reads and
@@ -85,7 +87,6 @@ export function SourceDetailsDialog({
   onShowDocuments,
   onClose,
   focusChannels = false,
-  focusWaiting = false,
   siblings = [],
   listed,
 }: {
@@ -99,9 +100,6 @@ export function SourceDetailsDialog({
   siblings?: readonly string[];
   /** Opened from a row's "Read a channel again…": the Channels heading takes the focus. */
   focusChannels?: boolean;
-  /** Opened from the mining switch's answer: the waiting list's group of channels waiting
-   *  for the mining notice takes the focus, else the Channels heading. */
-  focusWaiting?: boolean;
   /** What the copy calls the place the source lives on. */
   noun: PlaceNoun;
   /** Who looks at the source: decides which sections show and which exclusion buttons
@@ -129,6 +127,7 @@ export function SourceDetailsDialog({
   const [nonce, setNonce] = useState(0);
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [cardOpen, setCardOpen] = useState(false);
+  const [unfurlOpen, setUnfurlOpen] = useState(false);
   // Open the rule: Privacy and retention… opens at that rule's Remove…; Open the setting
   // at a Slack source's opt-out reaction.
   const [privacyAt, setPrivacyAt] = useState<{ rule: string } | { setting: "optout_reaction" } | undefined>(undefined);
@@ -166,9 +165,14 @@ export function SourceDetailsDialog({
   // else the Channels heading).
   const [readAgain, setReadAgain] = useState<KnowledgeSourceChannel | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
-  const [channelFocus, setChannelFocus] = useState<{ row: string | null } | null>(
-    focusChannels || focusWaiting ? { row: focusWaiting ? MINING_GROUP_ID : null } : null,
-  );
+  const [channelFocus, setChannelFocus] = useState<{ row: string | null } | null>(focusChannels ? { row: null } : null);
+  // The mining switch's answer named the channels waiting for the mining notice: each ask
+  // starts the waiting list on their page again, and their group takes the focus.
+  const [waitingAtMining, setWaitingAtMining] = useState(0);
+  const showWaiting = () => {
+    setWaitingAtMining((n) => n + 1);
+    setChannelFocus({ row: MINING_GROUP_ID });
+  };
   const channelsId = useId();
   const channelRows = useRef(new Map<string, HTMLLIElement>());
   const channelRow = (id: string, el: HTMLLIElement | null) => {
@@ -324,6 +328,7 @@ export function SourceDetailsDialog({
                     exclusions && caller.admin ? (uri, title) => changeButton("exclude", uri, title) : undefined
                   }
                   onEditCard={caller.admin ? () => setCardOpen(true) : undefined}
+                  onEditUnfurl={caller.admin && takesUnfurl(detail) ? () => setUnfurlOpen(true) : undefined}
                   onShowDocuments={
                     onShowDocuments
                       ? () => {
@@ -341,7 +346,7 @@ export function SourceDetailsDialog({
                   detail={detail}
                   caller={caller}
                   hidden={view.hidden}
-                  waitingAtMining={focusWaiting}
+                  waitingAtMining={waitingAtMining}
                   onWaitingChanged={() => {
                     setNonce((n) => n + 1);
                     onChanged();
@@ -361,6 +366,7 @@ export function SourceDetailsDialog({
                   org={org}
                   namespace={namespace}
                   name={name}
+                  contract={detail.table_contract}
                   rolling={isRolling(detail)}
                   headingId={`${sectionsId}-contract`}
                   onChanged={() => {
@@ -390,10 +396,26 @@ export function SourceDetailsDialog({
                     );
                     onChanged();
                   }}
+                  onTierSaved={() => {
+                    // Read again: the check and a held source's sync state follow the tier.
+                    setNonce((n) => n + 1);
+                    onChanged();
+                  }}
                 />
               )}
               {section === "content" && (
-                <Content org={org} namespace={namespace} detail={detail} listed={listed} onChanged={onChanged} />
+                <Content
+                  org={org}
+                  namespace={namespace}
+                  detail={detail}
+                  listed={listed}
+                  onChanged={onChanged}
+                  onMiningChanged={() => {
+                    setNonce((n) => n + 1);
+                    onChanged();
+                  }}
+                  onShowWaiting={showWaiting}
+                />
               )}
               {section === "jobs" && (
                 <Jobs
@@ -445,6 +467,23 @@ export function SourceDetailsDialog({
               onChanged();
             }}
             onClose={() => setCardOpen(false)}
+          />
+        </Suspense>
+      )}
+      {unfurlOpen && detail && (
+        <Suspense fallback={null}>
+          <UnfurlLinksDialog
+            org={org}
+            namespace={namespace}
+            name={name}
+            stored={detail.unfurl?.stored ?? null}
+            limits={detail.unfurl?.limits ?? null}
+            layer="confirm"
+            onSaved={() => {
+              setNonce((n) => n + 1);
+              onChanged();
+            }}
+            onClose={() => setUnfurlOpen(false)}
           />
         </Suspense>
       )}

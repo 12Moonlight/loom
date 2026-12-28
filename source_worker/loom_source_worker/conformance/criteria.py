@@ -36,9 +36,11 @@ from ..sync_types import (
     NAME_SYNTAX,
     IdentityUser,
     LinkOut,
+    Listed,
     Page,
     ReaderError,
     SourceReader,
+    StepSpent,
     SyncAccess,
     SyncDocument,
 )
@@ -215,9 +217,9 @@ async def _expired_cursor(bench: Bench, first: Page) -> str:
     """With `expired_epoch`, whose first call answers a resumed listing that its cursor
     expired: a reader resumed there from the first page's checkpoint starts its listing
     over rather than raise. It ends no page complete unless what it listed holds every
-    recorded id, and reports nothing gone; a fresh walk of that epoch lists the recorded
-    ids. Only a spec that declares how its upstream says a cursor expired has fixtures
-    with the epoch."""
+    recorded id, and reports none of them gone; a fresh walk of that epoch lists the
+    recorded ids. Only a spec that declares how its upstream says a cursor expired has
+    fixtures with the epoch."""
     epoch = bench.expect.expired_epoch
     if epoch is None:
         return ""
@@ -228,19 +230,37 @@ async def _expired_cursor(bench: Bench, first: Page) -> str:
     except ReaderError:
         return "expired_cursor"
     cut_short = not set(ids_of(resumed)) >= wanted
-    if any(page.gone for page in resumed) or (cut_short and any(p.complete for p in resumed)):
+    if any(wanted.intersection(p.gone) for p in resumed) or (
+        cut_short and any(p.complete for p in resumed)
+    ):
         return "expired_cursor"
     fresh = await walk(bench, await bench.reader(epoch))
     return "" if set(ids_of(fresh)) == wanted else "expired_cursor"
 
 
 async def _listing_live(bench: Bench) -> str:
-    """LIVE_PAGES pages of the upstream, twice: unique ids, the same both times."""
-    ids = ids_of(await walk(bench, await bench.reader(None), pages_max=LIVE_PAGES))
-    if len(set(ids)) != len(ids):
+    """LIVE_PAGES pages of the upstream, twice: neither walk lists a row twice alike (as
+    one `Listed`), and the rows each walk lists once, alike in both, come in the same
+    order. A row written while the walks ran may enter or leave their pages, or be
+    listed again at a new revision or time anywhere in them, as an edit moves a row to
+    the head of a listing newest first: only the rows that stayed as they were are
+    compared."""
+    first = await _live_items(bench)
+    if len(set(first)) != len(first):
         return "duplicate_id"
-    again = ids_of(await walk(bench, await bench.reader(None), pages_max=LIVE_PAGES))
-    return "unstable_ids" if again != ids else ""
+    again = await _live_items(bench)
+    if len(set(again)) != len(again):
+        return "duplicate_id"
+    listed = Counter(item.id for item in (*first, *again))
+    steady = {item for item in set(first) & set(again) if listed[item.id] == 2}
+    order, order_again = ([item for item in items if item in steady] for items in (first, again))
+    return "unstable_ids" if order != order_again else ""
+
+
+async def _live_items(bench: Bench) -> list[Listed]:
+    """What LIVE_PAGES pages of a walk of the upstream list."""
+    pages = await walk(bench, await bench.reader(None), pages_max=LIVE_PAGES)
+    return [item for page in pages for item in page.items]
 
 
 async def _list_changes(bench: Bench) -> str:
@@ -270,8 +290,9 @@ async def _concurrent(bench: Bench) -> str:
     changes since the listing's end, from `after`. Every id both epochs hold is listed
     exactly once across the first page and the rest (`resume_skipped`,
     `resume_repeated`), each insert and edit by the rest or the changes
-    (`concurrent_missed`), and no page reports a document gone that `after` holds, nor a
-    deleted one unless the spec claims `removal_evidence` (`resume_gone`)."""
+    (`concurrent_missed`), and no page reports a document gone that `after` holds
+    (`resume_gone`). A deleted document, or a tombstone of an earlier removal, may be
+    reported gone: whether the turn acts on that is what `removal_evidence` proves."""
     writes = bench.expect.concurrent
     if writes is None:
         return ""
@@ -292,9 +313,8 @@ async def _concurrent(bench: Bench) -> str:
         return "resume_repeated"
     if not {*writes.inserted, *writes.edited} <= set(ids_of(rest + changes)):
         return "concurrent_missed"
-    gone = {one for page in first + rest + changes for one in page.gone}
-    claims_removal = "removal_evidence" in bench.subject.conformance.words
-    return "resume_gone" if gone - deleted or (gone and not claims_removal) else ""
+    held = both.union(writes.inserted, writes.edited)
+    return "resume_gone" if any(held.intersection(p.gone) for p in first + rest + changes) else ""
 
 
 async def _revisions(bench: Bench) -> str:
@@ -472,7 +492,8 @@ def _valid(result: Any, schema: Mapping[str, Any]) -> bool:
 
 async def _live_ops(bench: Bench, *, live: bool) -> str:
     """Each recorded op's binding is read-only, its golden run ends within its deadline
-    on `e0` (or live), and its result validates against its schema."""
+    on `e0` (or live), and its result validates against its schema. A run whose call the
+    pace would start only past its deadline (`StepSpent`) fails by that deadline."""
     names = bench.expect.live_ops
     if not names:
         return "no_ops"
@@ -487,7 +508,7 @@ async def _live_ops(bench: Bench, *, live: bool) -> str:
         try:
             async with asyncio.timeout_at(deadline):
                 result = await op.run(op.golden, upstream=upstream, deadline=deadline)
-        except TimeoutError:
+        except (TimeoutError, StepSpent):
             return f"deadline:{name}"
         if op.result_schema is not None and not _valid(result, op.result_schema):
             return f"schema:{name}"

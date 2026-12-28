@@ -151,7 +151,7 @@ async def test_clickhouse_chunk_statements_keep_the_parent_filter_and_its_dates(
     for sql in (sql1, sql2):
         assert "NOT IN (SELECT agent, if(user_id = '', '-', user_id)" in sql
         assert "FROM loom.memory FINAL" in sql
-    assert "c.agent AS agent" not in sql1
+    assert "c.agent AS agent" in sql1 and "c.user_id AS user_id" in sql1
     assert ") AS pd ON pd.pd_memory_key = c.parent_memory_key" in sql2
     assert "toString(coalesce(ss.session_date, pd.temporal_anchor, toDateTime(0)))" in sql2
 
@@ -609,6 +609,16 @@ def _user(session: str) -> str:
     return "-" if session == "s6" else "u"
 
 
+def _chunk_insert(session: str, index: int, parent: str, cos: float, user: str) -> str:
+    return (
+        "INSERT INTO loom.memory_chunks (org, namespace, agent, user_id, session_id, "
+        "chunk_index, content_sha256, content, embedding, embedding_model, embedding_dim, "
+        f"parent_memory_key) VALUES ('{_ORG}', '{_NS}', 'bot', '{user}', '{session}', "
+        f"{index}, repeat('a', 64), 'harbor binoculars {session} {index}', {_vector(cos)}, "
+        f"'{_MODEL}', 3072, '{parent}')"
+    )
+
+
 def _setup() -> list[str]:
     def when(text: str | None) -> str:
         return f"'{text}'" if text else "NULL"
@@ -637,14 +647,7 @@ def _setup() -> list[str]:
             f"{when(anchor)}, {when(valid)}, '{_class(session, key)}', "
             f"{int((session, key) in _ATTESTED)})"
         )
-    for session, index, parent, cos, user in _CHUNKS:
-        out.append(
-            "INSERT INTO loom.memory_chunks (org, namespace, agent, user_id, session_id, "
-            "chunk_index, content_sha256, content, embedding, embedding_model, embedding_dim, "
-            f"parent_memory_key) VALUES ('{_ORG}', '{_NS}', 'bot', '{user}', '{session}', "
-            f"{index}, repeat('a', 64), 'harbor binoculars {session} {index}', {_vector(cos)}, "
-            f"'{_MODEL}', 3072, '{parent}')"
-        )
+    out.extend(_chunk_insert(*chunk) for chunk in _CHUNKS)
     out.append(
         "INSERT INTO loom.session_summaries (org, namespace, session_id, summary_text, "
         "summary_embedding, embedding_model, embedding_dim, valid_at) VALUES "
@@ -717,6 +720,273 @@ async def test_both_modes_serve_the_same_chunks(monkeypatch: pytest.MonkeyPatch)
     # in one read after the windows.
     assert len(heads.reads) == 2
     assert heads.reads[1] == [("bot", "u", "s1", "gone1")]
+
+
+def _copied_turn(session: str, index: int, turn: int, stored: str, *, sha: str = "a") -> list[str]:
+    """Evidence turn `turn`, stored under the class `stored`, and the link that says the
+    chunk `chunk:<session>:<index>`, whose text hashes to `sha` repeated, copies it."""
+    evidence_id = f"00000000-0000-0000-0000-{turn:012x}"
+    return [
+        "INSERT INTO loom.memory_evidence (evidence_id, org, namespace, agent, session_id, "
+        "role, content, content_sha256, source_class) VALUES "
+        f"('{evidence_id}', '{_ORG}', '{_NS}', 'bot', '{session}', 'user', 'said', '', "
+        f"'{stored}')",
+        "INSERT INTO loom.memory_chunk_sources (org, namespace, session_id, chunk_index, "
+        "content_sha256, memory_key, evidence_id) VALUES "
+        f"('{_ORG}', '{_NS}', '{session}', {index}, repeat('{sha}', 64), '', '{evidence_id}')",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.parametrize(
+    ("stored", "hold", "held"),
+    [("external", True, True), ("extracted", True, False), ("external", False, False)],
+    ids=["external_turn", "own_turn", "hold_off"],
+)
+async def test_both_modes_hold_a_parentless_chunk_by_the_turns_it_copies(
+    monkeypatch: pytest.MonkeyPatch, stored: str, hold: bool, held: bool
+) -> None:
+    """Each mode's statements over the fixture of `test_both_modes_serve_the_same_chunks`,
+    where the parent key of `chunk:s3:0` has no row. While memory.ask's pool holds
+    `external` rows out, that chunk is held when the turn it copies stores `external` and
+    served as it is when the turn stores another class; with the hold off it is served.
+    `chunk:s1:0` has a live parent of Loom's own text: the `external` turn it copies holds
+    it in no mode. Fails when a parentless chunk that copies an `external` turn is not
+    held under the hold, or when the two modes hold different chunks."""
+    from server.memory.app.retrieval.chunks import _search_memory_chunks
+    from server.memory.domain import probation
+
+    ch = LocalCH(
+        *_setup(),
+        ddl("memory_chunk_sources"),
+        ddl("memory_evidence"),
+        *_copied_turn("s3", 0, 1, stored),
+        *_copied_turn("s1", 0, 2, "external"),
+    )
+    q = _q(
+        org=_ORG,
+        namespace=_NS,
+        embedding_model=_MODEL,
+        query_vec=_QUERY,
+        entity_filter=[],
+        query_text="harbor binoculars",
+        top_k=2,
+    )
+
+    async def served() -> list[tuple[str, bool | None]]:
+        with probation.holding_out(hold):
+            hits = await _search_memory_chunks(ch, q, {"q": _QUERY})
+        return [(h.memory_key, h.repeats_unattested_external) for h in hits]
+
+    on_clickhouse = await served()
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg_memory, "parent_heads", _fixture_heads())
+    on_postgres = await served()
+
+    assert on_postgres == on_clickhouse
+    # `chunk:s3:0` is the third chunk served; no other chunk changes.
+    expected = [*_SERVED_HELD[:2], held, *_SERVED_HELD[3:]]
+    assert on_clickhouse == list(zip([key for key, *_ in _SERVED], expected, strict=True))
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+async def test_an_external_turn_holds_each_parentless_chunk_of_its_session_and_index() -> None:
+    """A link names its chunk by session and index, and each request numbers its chunks
+    from 0. So the `external` turn one request's chunk copies also holds the parentless
+    chunk another request of the session wrote at that index, which copies a turn of
+    Loom's own class; the chunk at the next index, which copies no `external` turn, is
+    served. Fails when the read holds a chunk at another index, or tells apart two chunks
+    their links name alike."""
+    from server.memory.domain import probation
+    from server.memory.store import lookups
+
+    ch = LocalCH(
+        ddl("memory_chunk_sources"),
+        ddl("memory_evidence"),
+        *_copied_turn("s9", 0, 1, "extracted"),
+        *_copied_turn("s9", 0, 2, "external", sha="b"),
+        *_copied_turn("s9", 1, 3, "extracted"),
+    )
+    rows: list[dict[str, Any]] = [
+        {"memory_key": "chunk:s9:0", "namespace": _NS, "parent_classes": []},
+        {"memory_key": "chunk:s9:1", "namespace": _NS, "parent_classes": []},
+    ]
+    with probation.holding_out(True):
+        judged = await lookups.held_by_copied_turns(rows, org=_ORG, namespace=_NS, ch=ch)
+    assert [bool(r.get("parent_unattested_external")) for r in judged] == [True, False]
+
+
+class _CopiedTurnsCH(StubCH):
+    """A `StubCH` that answers the read of the turns chunks copy with `external`, the
+    chunks that copy an `external` turn, or fails it when `external` is None."""
+
+    def __init__(self, external: list[tuple[str, int]] | None) -> None:
+        super().__init__()
+        self.external = external
+        self.copied: list[dict[str, Any]] = []
+
+    async def query_all(self, sql: str, params: Any = None, **kw: Any) -> Any:
+        if "loom.memory_chunk_sources" not in sql:
+            return await super().query_all(sql, params, **kw)
+        self.copied.append(dict(params or {}))
+        if self.external is None:
+            raise RuntimeError("down")
+        return [
+            {"namespace": "ns", "session_id": session, "chunk_index": index}
+            for session, index in self.external
+        ]
+
+
+def _window_rows(postgres: bool) -> list[Any]:
+    """Stage 2's rows: `chunk:s1:0`, whose parent `live` has a row of Loom's own text,
+    and its window row `chunk:s1:1`, whose parent `orphan` has none, as each mode's
+    statement returns them."""
+    rows = [_row("s1", 0, "live", 0.1), _row("s1", 1, "orphan", 0.15, is_neighbor=1)]
+    if not postgres:
+        rows[0].update(parent_classes=["asserted"], parent_unattested_external=0)
+        rows[1].update(parent_classes=[], parent_unattested_external=0)
+    return rows
+
+
+@pytest.fixture(params=[False, True], ids=["clickhouse", "postgres"])
+def either_mode(request: Any, monkeypatch: pytest.MonkeyPatch) -> bool:
+    """Each authority in turn; under Postgres the parent `live` has a head."""
+    if request.param:
+        monkeypatch.setattr(pg, "enabled", lambda: True)
+        heads = _Heads({("bot", "u", "s1", "live"): _head()})
+        monkeypatch.setattr(pg_memory, "parent_heads", heads)
+    return bool(request.param)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold", [True, False], ids=["hold_on", "hold_off"])
+async def test_a_parentless_window_row_is_held_by_the_turns_it_copies(
+    either_mode: bool, hold: bool
+) -> None:
+    """A window row is classed as a candidate is. While memory.ask's pool holds `external`
+    rows out, the leg reads the turns its parentless chunks copy in one keyed read per
+    set of rows, and none for a set whose chunks all have a live parent: here none for
+    the candidate and one for its window row, which is held. With the hold off the leg
+    reads no link."""
+    from server.memory.domain import probation
+
+    ch = _CopiedTurnsCH([("s1", 1)])
+    ch.query_all_returns += [[_cand("s1", 0, "live", 0.1)], _window_rows(either_mode)]
+    with probation.holding_out(hold):
+        hits = await _leg(ch, top_k=5)
+
+    assert [(h.memory_key, h.repeats_unattested_external) for h in hits] == [
+        ("chunk:s1:0", False),
+        ("chunk:s1:1", hold),
+    ]
+    assert [(read["nss"], read["chunks"]) for read in ch.copied] == (
+        [(["ns"], [("s1", 1)])] if hold else []
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("window", [True, False], ids=["window_row", "candidate"])
+async def test_a_failed_read_of_the_copied_turns_drops_the_rows_it_would_class(
+    either_mode: bool, monkeypatch: pytest.MonkeyPatch, window: bool
+) -> None:
+    """The class of a parentless chunk whose turns could not be read is not known, so
+    under the hold the leg serves none of the rows that read was for and notes it: the
+    window rows (`chunk_windows_dropped`), or the candidates (`chunk_leg_dropped`)."""
+    from server.memory.domain import probation
+    from server.observability import degradations
+
+    noted: list[str] = []
+    monkeypatch.setattr(degradations, "partial", lambda op, reason, err=None: noted.append(reason))
+    ch = _CopiedTurnsCH(None)
+    rows = _window_rows(either_mode)
+    if not window:
+        # The parentless chunk is the candidate: the read for the candidates fails.
+        rows = [{**rows[1], "chunk_index": 0, "memory_key": "chunk:s1:0", "is_neighbor": 0}]
+    ch.query_all_returns += [[_cand("s1", 0, rows[0]["parent_memory_key"], 0.1)], rows]
+    with probation.holding_out(True):
+        hits = await _leg(ch, top_k=5)
+
+    assert [h.memory_key for h in hits] == (["chunk:s1:0"] if window else [])
+    assert noted == ["chunk_windows_dropped" if window else "chunk_leg_dropped"]
+    assert len(ch.copied) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+async def test_the_neighbour_statement_dates_a_window_row_by_its_keys_rows_in_every_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The separate neighbour statement reads the parent side of its window rows' keys
+    alone, by key and not by identity: a window row takes the newest dates and the classes
+    of its key's live rows in every session, and its own session's digest first, also when
+    its key is not its anchor's (s10:1, cut from `setkey`). A window row whose parent the
+    read does not serve stays out (s1:1)."""
+    from server.memory.app.retrieval.chunks import _chunk_neighbor_sql
+
+    monkeypatch.setattr(
+        "server.memory.app.retrieval.chunks.settings.memory_search_chunk_date_source", "session"
+    )
+    q = _q(
+        org=_ORG,
+        namespace=_NS,
+        embedding_model=_MODEL,
+        query_vec=_QUERY,
+        entity_filter=[],
+        query_text="harbor binoculars",
+    )
+    anchors = [("s10", 0), ("memory.set:setkey", 0), ("s5", 0), ("s1", 0)]
+    params = {"q": _QUERY, "org": _ORG, "ns": _NS, "model": _MODEL}
+    sql, bound = _chunk_neighbor_sql(anchors, q=q, base_params=params)
+    # far from the query, so only the window of s10's anchor reads it
+    rows = await LocalCH(*_setup(), _chunk_insert("s10", 1, "setkey", 0.05, "u")).query_all(
+        sql, bound
+    )
+
+    assert sorted(
+        (
+            r["memory_key"],
+            r["temporal_anchor"],
+            r["valid_at"],
+            sorted(r["parent_classes"]),
+            int(r["parent_unattested_external"]),
+        )
+        for r in rows
+    ) == [
+        # the newest dates of the key's live rows: s11's, and s12's over s10's
+        (
+            "chunk:memory.set:setkey:0",
+            "2025-03-01 00:00:00",
+            "2025-03-02 00:00:00",
+            ["external", "imported"],
+            1,
+        ),
+        ("chunk:s10:0", "2025-05-01 00:00:00", "2025-05-02 00:00:00", ["asserted", "external"], 0),
+        # the dates and classes of its own key's live rows, not of its anchor's key
+        ("chunk:s10:1", "2025-03-01 00:00:00", "2025-03-02 00:00:00", ["external", "imported"], 1),
+        ("chunk:s1:0", "2025-01-02 03:04:05", "2025-01-03 00:00:00", ["asserted"], 0),
+        ("chunk:s5:0", "2024-06-01 00:00:00", "2024-06-01 00:00:00", ["asserted"], 0),
+    ]
+
+
+def test_the_postgres_neighbour_statement_joins_its_anchors_digests_alone(
+    postgres: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under Postgres the heads date the neighbour rows and name their classes, so the
+    statement joins no parent side, and its digest side reads the anchors' sessions alone."""
+    from server.memory.app.retrieval.chunks import _chunk_neighbor_sql
+
+    monkeypatch.setattr(
+        "server.memory.app.retrieval.chunks.settings.memory_search_chunk_date_source", "session"
+    )
+    q = _q(entity_filter=[], query_text="harbor binoculars")
+    base = {"q": q.query_vec, "org": q.org, "ns": q.namespace, "model": "m"}
+    sql, params = _chunk_neighbor_sql([("s1", 3), ("s0", 0), ("s1", 9)], q=q, base_params=base)
+
+    assert "loom.memory_embeddings" not in sql and "pd_memory_key" not in sql
+    assert "AND session_id IN {all_sess:Array(String)}\n            GROUP BY session_id" in sql
+    assert params["all_sess"] == ["s0", "s1"]
 
 
 # ---------------------------------------------------------------- include_usage

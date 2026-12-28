@@ -18,6 +18,8 @@ from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_search import MemorySearchInput
 from server.memory.app import past_time as reads
 from server.memory.app.search import past_time
+from server.memory.domain.search_sql import _build_where
+from server.memory.domain.search_types import SearchQuery
 from server.memory.store import past_time_search as store
 from server.memory.store.past_time import KeyId, ScopeQuery
 from server.memory.store.past_time_search import Candidate, SearchSet
@@ -449,6 +451,29 @@ _SHADOW = naming.shadow_of("n")
 _SHADOWED = LabelScope(targets=("n",), unheld={"n": ("gone",)}, shadows={_SHADOW: (7,)})
 
 
+def test_the_vector_leg_ranks_none_of_the_readers_own_per_item_rows() -> None:
+    """Fails when a search at another time ranks the vector of a row the caller wrote
+    under a set it reads on its own rows alone: the as-of set and the leg's other
+    statements serve none of them, so such a row would take a candidate's place, be
+    dropped, and cost a read of the shadow's memory rows."""
+    own = LabelScope(targets=("n",), own_only={_SHADOW: frozenset({8})}, own_actor="sa:x")
+    sql, params = store.vector_leg(_as_of(), "o", "n", "m", [0.1, 0.2], 60, label=own)
+    assert "FROM loom.memory FINAL" not in sql and _SHADOW not in params.values()
+    # Today's fact leg lets the same rows in, by their memory row.
+    today = SearchQuery(
+        org="o",
+        namespace="n",
+        scope="private",
+        agent="*",
+        embedding_model="m",
+        query_vec=[0.1],
+        top_k=10,
+        label=own,
+    )
+    where, _ = _build_where(today)
+    assert any("FROM loom.memory FINAL" in term for term in where)
+
+
 @pytest.mark.skipif(clickhouse_local.CLICKHOUSE is None, reason="clickhouse binary not installed")
 def test_the_stored_vectors_read_answers_a_text_asked_for_that_has_its_vector() -> None:
     """On clickhouse-local against `loom.memory_embeddings`: of the versions asked for,
@@ -734,6 +759,16 @@ def test_the_cap_keeps_a_keys_best_ranked_rows_and_seats_its_newest() -> None:
     }
     for key in (s1, s2, OTHER):
         assert seats[key].rank_score == scores[key] and seats[key].score_components == {}
+
+
+def test_the_cap_counts_the_replaced_rows_of_a_key_apart() -> None:
+    """Two sessions' rows of one key were replaced and outrank the one that held. Fails when
+    a cap of one leaves the row that held out of a search that asks for replaced facts."""
+    replaced = {"status": "superseded"}
+    rows = _session_rows(_days(3))
+    kept = [*((key, row.model_copy(update=replaced)) for key, row in rows[:2]), rows[2]]
+    seats = past_time.seats("ns", kept, _scores(kept), 1)
+    assert list(seats) == [kept[0][0], kept[2][0]]
 
 
 def test_a_cap_of_zero_keeps_every_row() -> None:

@@ -306,7 +306,10 @@ def repo_key(repo: str, git_remote: str) -> str:
     renames the mirror. The remote decides when it is a URL or `user@host:path` with a
     host; a local path or `file://` mirror leaves the entry's `repo` to decide (a bare
     `owner/name` is GitHub unless its first segment holds a dot, which makes it the
-    host).
+    host). A name whose first part is an IPv6 address in brackets, with a port after
+    them or without, is the key as written, with a `.` in the address or without; one
+    with a `.` is keyed so where the key keeps that first part: no `..` segment follows
+    it, and it holds no `@`, `?` or `#`.
     The host is lower-cased and IDNA-folded, its trailing dot, default port (any port on
     github.com, gitlab.com and bitbucket.org) and aliases dropped, and one that holds a
     `:` is written in brackets, as `parse_remote` names it, so a port stands after
@@ -315,9 +318,20 @@ def repo_key(repo: str, git_remote: str) -> str:
     raw = (repo or "").strip()
     parts = _remote_parts((git_remote or "").strip()) or _remote_parts(raw)
     if parts is None:
-        # A GitHub login holds no dot, so a dotted first segment is the host.
+        # A GitHub login holds no dot, so a dotted first segment is the host. An IPv6
+        # address in brackets can hold one too, where it ends in a dotted quad: it is no
+        # host name with a port, and the name is the key as written, as with no `.`. The
+        # first part is tested percent-decoded, as the name is keyed. The name is keyed
+        # as written where the key keeps its first part: no `..` segment follows it, and
+        # it holds no `@`, `?` or `#`.
         first, _, rest = raw.partition("/")
-        if "." in first and rest:
+        written = unquote(first)
+        as_written = (
+            _address_in_brackets(written, written[1:].partition("]")[0])
+            and ".." not in unquote(rest).split("/")
+            and not _holds(first, "@?#")
+        )
+        if "." in first and rest and not as_written:
             name, _, digits = first.partition(":")
             # ASCII digits only, as a URL's port: `int` refuses a digit that is no decimal
             parts = (name, int(digits) if digits.isascii() and digits.isdigit() else None, rest)
@@ -377,7 +391,7 @@ def public_provider(remote: str) -> str:
 def pr_web_url(repo: str, number: int, *, git_remote: str, pr_source: str) -> str:
     """The web page of pull request `number`, by where the entry's PR history is read
     (`RepoConfig.pr_source`): Forgejo's `/pulls/N` on the host and port of its
-    `git_remote`, the API's own; GitHub's `/pull/N` for an `owner/name` GitHub entry.
+    `git_remote`, the API's own; GitHub's `/pull/N` for a GitHub entry (`remote_repo`).
     '' for any other source, whose server's link form is not known, and without a
     repository or number."""
     page = "pulls" if pr_source == "forgejo" else "pull"
@@ -390,6 +404,21 @@ def issue_web_url(repo: str, number: int, *, git_remote: str, pr_source: str) ->
     return _web_url(repo, number, "issues", git_remote=git_remote, pr_source=pr_source)
 
 
+def remote_repo(repo: str, git_remote: str) -> str:
+    """The repository GitHub is asked about for an entry named `repo`: the one its
+    `git_remote` names where the name carries a host (`git.example.com/team/loom`), which
+    GitHub answers 404 to, else `repo`. A GitHub repository is `owner/name` and a login
+    holds no dot and no colon, so a first part with either is a host, and so is the first
+    of three parts. `repo` too where the remote names none."""
+    first, _, rest = repo.partition("/")
+    if not rest or not ("." in first or ":" in first or "/" in rest.strip("/")):
+        return repo
+    try:
+        return parse_remote(git_remote).repo
+    except ValueError:
+        return repo
+
+
 def _web_url(repo: str, number: int, page: str, *, git_remote: str, pr_source: str) -> str:
     if not number:
         return ""
@@ -399,6 +428,7 @@ def _web_url(repo: str, number: int, page: str, *, git_remote: str, pr_source: s
         except ValueError:
             return ""
         return f"{origin}/{owner}/{name}/{page}/{number}"
+    repo = remote_repo(repo, git_remote)
     if pr_source != "github" or not repo or "." in repo.split("/", 1)[0]:
         return ""
     return f"https://github.com/{repo}/{page}/{number}"

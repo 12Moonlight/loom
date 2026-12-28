@@ -36,7 +36,9 @@ holds the wrong shape, run `namespace.audit` and show the owner its
 findings before any rework: `memory.move` keeps an old key readable
 through a redirect. When the namespace is being used as an object store,
 a `context.pack` that reads the whole namespace carries a
-`namespace_health` block; one narrowed to one user or session carries none.
+`namespace_health` block once the server has audited it, so a pack without
+the block does not mean the namespace is healthy. A pack narrowed to one
+user or session carries none.
 
 ## Writing a fact
 
@@ -51,6 +53,13 @@ a `context.pack` that reads the whole namespace carries a
   write "Inferred from A and B: C" with `confidence` below 1.0 — not C. A
   future session, and the human review queue, must be able to tell the two
   apart. This is the single most common way a memory store rots.
+- **Code names in backticks.** Loom links a memory to code only when it is tagged
+  `repo:<id>` for an indexed repository (an MCP connection bound to the checkout
+  adds the tag to a `memory.set`) or saved in that repository's code namespace. With
+  `files`, "`record` keeps insertion order" (or record()) then links it to that
+  function and marks it when the function changes; "record keeps insertion order"
+  links only the file. A name under four letters, or one the files define more than
+  once, takes its class or module: `Worker.run`.
 - **Update, don't fork.** A changed value goes to the same key (`memory.set`
   on the key, or `memory.update_by_id`), with `if_match_sha256` set to the
   `content_sha256` you read when another writer may race you; a `409` means
@@ -160,9 +169,12 @@ refuted and set aside shows the refuted label. For `(upstream changed: …)`, se
 `kind_state`, `label`, `excerpt` and writer; a hypothesis's `assessments`), `edges` as
 one `sentence` each, newest first (`depends_on` reads "rests on", `derived_from` "comes
 from", `supersedes` "replaces"), and `not_shown`, the keys reached that you cannot read
-or that hold no live row, counted. `suggested` holds pending suggestions, apart from the
-path: nobody accepted them, so never give one as a reason, and name one only as
-unaccepted. `cut: true` means the walk stopped before it read every edge.
+or that hold no live row, counted. From a decision the chain also follows its lineage
+links: a node with `namespace` is a decision of that namespace, not of yours, and one
+with `version_id` is one version of the decision, not its current row. `suggested` holds
+pending suggestions, apart from the path: nobody accepted them, so never give one as a
+reason, and name one only as unaccepted. `cut: true` means the walk stopped before it
+read every edge.
 
 ## Changing a document someone else may change
 

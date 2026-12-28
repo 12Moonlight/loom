@@ -37,6 +37,8 @@ test runner.
 | Web CPU                  | What does each call cost a web process's main thread, and does capacity grow with the processes?         | `web_cpu_per_op.py`                                                                                                                                                            |
 | Document scale           | Does each document search leg hold its bar in one large namespace?                                       | `documents_scale.py`                                                                                                                                                           |
 | Document growth          | How does each document figure grow with the corpus, under both storage authorities?                      | `documents_scale_ladder.py`                                                                                                                                                    |
+| Erasure scale            | How long do a speaker erasure, a document purge and a retention sweep take, and what do they read?       | `erasure_scale.py`                                                                                                                                                             |
+| Slack backfill           | How long does a Slack source's first year take to read at Slack's published method tiers?                | `slack_backfill.py` (offline)                                                                                                                                                  |
 | Graph read cost          | What do the graph reads read and take on a hub and on ten million relations?                             | `graph_read_cost.py`                                                                                                                                                           |
 | Upstream note cost       | What do upstream notes add to get, search, health and the worklist beside a million edges?               | `upstream_note_cost.py`                                                                                                                                                        |
 | Consumer acceptance      | Does one kind of deployment get precise answers at an acceptable cost?                                   | `acceptance/{code_agent,memory_app,plugin,harness}.py`                                                                                                                         |
@@ -58,6 +60,10 @@ Its `permissioned` leg measures permission-filtered search on a mirror at four r
 shares on two access models, measures each remedy for it, and picks one remedy per reader
 class by a fixed rule ([permission-filtered search](./results.md#permission-filtered-search)).
 It needs a server with auth on, and real vectors from a listed corpus to be evidence.
+
+Its `worker-backfill` leg loads no corpus: a worker subject stores 100,000 documents
+through 500-entry `put_batch` calls against a server on the local embedder, and misses
+past an hour ([worker backfill](./results.md#worker-backfill)).
 
 Its `analyst-isolation` leg checks that analyst queries stay off the serving compute. It
 loads four orgs of `scale_load.py`'s memory versions (20 million keys, no vectors) when the
@@ -134,7 +140,8 @@ The server's defaults are the ones these benches chose. Changing the `LOOM_LLM_M
   ([why](./methodology.md#fake-providers-make-scores-meaningless)). A ranking regression
   can merge unseen unless someone runs the gates on a real deployment.
 - **Few measurements are committed.** [Results](./results.md) lists each committed
-  measurement with its artifact under `bench/results/`, the instrument it ran under and a
+  measurement with its artifact (under `bench/results/`, or a generated page such as
+  [link extraction quality](./link-quality.md)), the instrument it ran under and a
   reproduction command. A number for your data and providers has to be produced on your
   own deployment.
 - **Most harnesses need data the repository does not hold.** Third-party corpora are

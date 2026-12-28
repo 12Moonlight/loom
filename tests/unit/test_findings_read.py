@@ -1,14 +1,14 @@
 """A finding in a links read: `resolve_records` answers each finding address with its
 record, titled with the record's own text, only in the reader's own namespaces, only to a
-request that reads whole namespaces and only while the record is active; and
-`knowledge.get` shows the agent's lead from the item to a `record` node, dropping a link
-whose record the reader cannot see."""
+request that reads whole namespaces, only while the record is active and only when the
+reader's label scope admits it; and `knowledge.get` shows the agent's lead from the item to
+a `record` node, dropping a link whose record the reader cannot see."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import Any
 
 import pytest
@@ -31,29 +31,39 @@ SUMMARY = "The retry loop drops the last page."
 
 
 class Records:
-    """The record heads and schemas a links read resolves findings with, and each read."""
+    """The records and schemas a links read resolves findings with, and each read. A record
+    whose key is in `hidden` is one the reader's label scope leaves out."""
 
     def __init__(self) -> None:
         self.heads: dict[tuple[str, str, str], RecordHead] = {}
         self.schemas: dict[tuple[str, str], dict[str, Any]] = {}
+        self.hidden: set[tuple[str, str, str]] = set()
         self.head_reads: list[list[tuple[str, str, str]]] = []
         self.schema_reads: list[tuple[str, str]] = []
         self.fail = False
 
-    def put(self, ns: str, key: str, fields: dict[str, Any], *, schema: str = "finding") -> str:
+    def put(
+        self,
+        ns: str,
+        key: str,
+        fields: dict[str, Any],
+        *,
+        schema: str = "finding",
+        source_class: str = "asserted",
+    ) -> str:
         self.heads[(ns, schema, key)] = RecordHead(
-            ns, schema, key, "r1", "bot", "bo@example.com", "s1", json.dumps(fields)
+            ns, schema, key, "r1", "bot", "bo@example.com", "s1", json.dumps(fields), source_class
         )
         self.schemas.setdefault((ns, schema), {"status": "active", "link_json": LINK_JSON})
         return finding_address(ns, schema, key)
 
-    async def key_heads(
-        self, org: str, keys: list[tuple[str, str, str]]
+    async def target_records(
+        self, org: str, refs: Collection[tuple[str, str, str]]
     ) -> dict[tuple[str, str, str], RecordHead]:
-        self.head_reads.append(sorted(keys))
+        self.head_reads.append(sorted(refs))
         if self.fail:
             raise ConnectionError("records unavailable")
-        return {k: self.heads[k] for k in keys if k in self.heads}
+        return {k: self.heads[k] for k in refs if k in self.heads and k not in self.hidden}
 
     async def schema_row(self, org: str, namespace: str, name: str) -> dict[str, Any] | None:
         self.schema_reads.append((namespace, name))
@@ -63,7 +73,7 @@ class Records:
 @pytest.fixture
 def stored(monkeypatch: pytest.MonkeyPatch) -> Records:
     r = Records()
-    monkeypatch.setattr(records, "key_heads", r.key_heads)
+    monkeypatch.setattr(records, "target_records", r.target_records)
     monkeypatch.setattr(records, "schema_row", r.schema_row)
     monkeypatch.setattr(findings, "request_narrowed", lambda: False)
     return r
@@ -73,10 +83,28 @@ def resolve(namespaces: tuple[str, ...], addresses: list[str]) -> dict[str, Reco
     return asyncio.run(findings.resolve_records(ORG, namespaces, addresses))
 
 
+@pytest.mark.parametrize(
+    ("stored_class", "named"),
+    [("imported", "imported"), ("external", "external"), ("", "imported"), ("asserted", "")],
+)
+def test_a_finding_s_record_names_the_class_of_its_title(
+    stored: Records, stored_class: str, named: str
+) -> None:
+    """Fails when a finding's record node names no class for a copied record: its title is
+    the record's own text, which the fence reads by the node's class, and a record written
+    before records stored a class reads as copied."""
+    from server.knowledge.app.item_links_read import _node_end
+
+    address = stored.put(NS, "k1", {"item": ISSUE, "summary": SUMMARY}, source_class=stored_class)
+    node = resolve((NS,), [address])[address]
+    assert node == RecordNode(NS, SUMMARY, named)
+    assert _node_end(address, node, "record").source_class == named
+
+
 def test_a_finding_resolves_to_its_record_titled_with_its_own_text(stored: Records) -> None:
     address = stored.put(NS, "k1", {"item": ISSUE, "summary": SUMMARY})
 
-    assert resolve((NS,), [address, ISSUE]) == {address: RecordNode(NS, SUMMARY)}
+    assert resolve((NS,), [address, ISSUE]) == {address: RecordNode(NS, SUMMARY, "")}
     assert stored.schema_reads == [(NS, "finding")]
 
 
@@ -85,7 +113,7 @@ def test_a_percent_encoded_key_resolves_the_decoded_key(stored: Records) -> None
     assert address == "record:pub/finding/finding%3A3f9a"
     stored.put(NS, "finding%3A3f9a", {"item": ISSUE, "summary": "the undecoded key"})
 
-    assert resolve((NS,), [address]) == {address: RecordNode(NS, SUMMARY)}
+    assert resolve((NS,), [address]) == {address: RecordNode(NS, SUMMARY, "")}
     assert stored.head_reads == [[(NS, "finding", "finding:3f9a")]]
 
 
@@ -98,9 +126,9 @@ def test_one_head_read_and_one_schema_read_per_distinct_schema(stored: Records) 
     got = resolve((NS,), [a, b, c])
 
     assert got == {
-        a: RecordNode(NS, "one"),
-        b: RecordNode(NS, "two"),
-        c: RecordNode(NS, "cause/k3"),
+        a: RecordNode(NS, "one", ""),
+        b: RecordNode(NS, "two", ""),
+        c: RecordNode(NS, "cause/k3", ""),
     }
     assert len(stored.head_reads) == 1
     assert sorted(stored.schema_reads) == [(NS, "cause"), (NS, "finding")]
@@ -201,21 +229,40 @@ async def test_a_link_whose_record_the_reader_cannot_see_is_dropped(
     assert graph["edges"] == [] and [n["address"] for n in graph["nodes"]] == [ISSUE]
 
 
-async def test_a_namespace_the_label_scope_may_narrow_shows_no_record(
+async def test_a_namespace_the_label_scope_may_narrow_shows_a_record_it_admits(
     world: LinkWorld, stored: Records, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Fails when a namespace that holds some row the reader's label scope leaves out
+    hides every finding of it: each record is judged by its own entries."""
     owner = stored.put(NS, "k1", {"item": ISSUE, "summary": SUMMARY})
     lead(world, owner)
 
     async def narrowed(org: str, targets: Iterable[str] | None) -> LabelScope:
         named = tuple(sorted(targets or ()))
-        return LabelScope(targets=named, unheld={ns: ("team#1",) for ns in named})
+        return LabelScope(targets=named, unheld={ns: ("team#1:everyone",) for ns in named})
 
     monkeypatch.setattr(item_links_read.label_scope, "scope", narrowed)
 
     graph = await world.get(ISSUE, authority="all")
 
-    assert graph["edges"] == [] and stored.head_reads == []
+    assert [n["title"] for n in graph["nodes"] if n["address"] == owner] == [SUMMARY]
+    assert stored.head_reads == [[(NS, "finding", "k1")]]
+
+
+async def test_a_record_the_label_scope_hides_drops_its_link(
+    world: LinkWorld, stored: Records
+) -> None:
+    """Fails when a link is served while the version of its record the namespace holds is
+    hidden from the reader, even a link whose own row carries no removal entry (one an
+    earlier version of the record asserted): the record's read decides."""
+    owner = stored.put(NS, "k1", {"item": ISSUE, "summary": SUMMARY})
+    lead(world, owner)
+    stored.hidden.add((NS, "finding", "k1"))
+
+    graph = await world.get(ISSUE, authority="all")
+
+    assert graph["edges"] == [] and [n["address"] for n in graph["nodes"]] == [ISSUE]
+    assert stored.head_reads == [[(NS, "finding", "k1")]]
 
 
 async def test_records_that_cannot_be_read_drop_their_links_and_say_so(

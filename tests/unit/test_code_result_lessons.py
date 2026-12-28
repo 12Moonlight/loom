@@ -622,6 +622,20 @@ async def test_a_row_left_out_for_one_file_but_served_for_another_is_not_counted
 
 
 @pytest.mark.asyncio
+async def test_a_shadow_row_and_a_target_row_of_one_key_serve_one_lesson(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the lessons key a row of a namespace's derived shadow, which the listing
+    answers under the shadow's name, apart from the namespace's own row of the same key:
+    both would be served, where a reader sees one namespace and one key."""
+    from server.core.naming import shadow_of
+
+    rows = [_hit("note/shared"), _hit("note/shared", shadow_of("mem-home"))]
+    found = await _lessons(monkeypatch, {"a.py": rows}, ["a.py"])
+    assert [r["memory_key"] for r in found] == ["note/shared"]
+
+
+@pytest.mark.asyncio
 async def test_the_token_cap_holds_on_serialized_rows_without_cutting_notes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -695,6 +709,42 @@ def _stub_reads(
 
 def _input(**kw: Any) -> CodeSearchInput:
     return CodeSearchInput(org="acme", namespace="code-repo", query="q", **kw)
+
+
+@pytest.mark.asyncio
+async def test_a_search_pages_token_budget_caps_its_lessons(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A code.search's lessons take at most what its page left of `token_budget`, each
+    whole, the rest counted as left out; the read takes no cap of its own from it, and a
+    page that left nothing carries none and counts every one."""
+    reads: list[dict[str, Any]] = []
+    rows = [{"path": "a.py", "memory_key": f"m{i}", "excerpt": "t" * 200} for i in range(3)]
+    cost = code_plane_reads.lesson_tokens(rows[0])
+
+    async def _read(org: str, nss: list[str], trunk: str, paths: list[str], **kw: Any) -> Any:
+        reads.append(kw)
+        return path_lessons.Lessons(rows, 1)
+
+    _stub_reads(monkeypatch, ["code-repo"], [])
+    monkeypatch.setattr(path_lessons, "lessons_for_paths", _read)
+    monkeypatch.setattr(settings, "code_search_token_budget", 0)
+
+    async def search(_input: CodeSearchInput) -> CodeSearchOutput:
+        unit = CodeUnit(path="a.py")
+        return CodeSearchOutput(results=[unit], route="hybrid", tokens_returned=500)
+
+    wrapped = result_lessons.WithLessons(search, result_lessons.search_paths)
+
+    one = await wrapped(_input(token_budget=500 + cost))
+    assert [r["memory_key"] for r in one.lessons] == ["m0"] and one.lessons_left_out == 3
+    assert reads[-1]["token_budget"] == settings.code_result_lessons_tokens
+    for unlimited in (0, None):
+        every = await wrapped(_input(token_budget=unlimited))
+        assert len(every.lessons) == 3 and every.lessons_left_out == 1
+
+    spent = await wrapped(_input(token_budget=500))
+    assert (spent.lessons, spent.lessons_left_out) == ([], 4)
 
 
 @pytest.mark.asyncio

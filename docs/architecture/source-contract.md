@@ -92,7 +92,7 @@ the fixtures do not hold fails the word `fixture_miss`.
 
 | Word                   | Holds when, on the fixtures                                                                                                                                                                                                                | Live check                                                       |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- |
-| `listing`              | a walk of `e0` reads at least two pages, the first with a checkpoint; ids are unique, the same on a second walk, and are the recorded set                                                                                                  | two pages, twice: unique ids, the same both times                |
+| `listing`              | a walk of `e0` reads at least two pages, the first with a checkpoint; ids are unique, the same on a second walk, and are the recorded set                                                                                                  | two pages, twice: unique rows, the unchanged ones in one order   |
 | `list_changes`         | from the last checkpoint of a walk of `e0`, the changed-since listing of `e1` names the edits, the one at the newest second included, and nothing unchanged                                                                                | none                                                             |
 | `revisions`            | an unchanged document keeps its revision across the epochs, and the edited one gets another                                                                                                                                                | none                                                             |
 | `removal_evidence`     | the deleted document reads `gone` in `e1`, and under each transient fault no present document does                                                                                                                                         | a lookup of a document listed now answers, and not `gone`        |
@@ -124,9 +124,9 @@ the recorded answers ends before the deadline.
 | Step              | Holds when                                                                                                                                                                                                                                                                                                                                                                                         | Fails with                                                              |
 | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | checkpoint replay | a fresh reader resumed from the checkpoint of the first, the middle and the last page with pages after it lists exactly the documents of the pages after it, in order                                                                                                                                                                                                                              | `checkpoint_replay`                                                     |
-| expired cursor    | over the epoch the manifest names `expired_epoch`, whose first call answers that the cursor expired, a reader resumed from the first page's checkpoint starts its listing over rather than raise: it ends no page complete before it listed the recorded set, and reports nothing gone                                                                                                             | `expired_cursor`                                                        |
+| expired cursor    | over the epoch the manifest names `expired_epoch`, whose first call answers that the cursor expired, a reader resumed from the first page's checkpoint starts its listing over rather than raise: it ends no page complete before it listed the recorded set, and reports no recorded document gone                                                                                                | `expired_cursor`                                                        |
 | future cursor     | with `future_item` modified a day past the recording's `clock`, the changed-since listing still names the edit: the checkpoint stays at or before the clock                                                                                                                                                                                                                                        | `future_cursor`                                                         |
-| concurrent writes | the first page listed from one epoch and the rest, resumed at its checkpoint, from one that holds inserts, edits and deletes made in between: each document both epochs hold is listed once, each insert and edit by the rest or the changes after it, and nothing still held is reported gone, nor anything unless the spec claims `removal_evidence`                                             | `resume_skipped`, `resume_repeated`, `concurrent_missed`, `resume_gone` |
+| concurrent writes | the first page listed from one epoch and the rest, resumed at its checkpoint, from one that holds inserts, edits and deletes made in between: each document both epochs hold is listed once, each insert and edit by the rest or the changes after it, and nothing the second epoch holds is reported gone, though a deleted document or a tombstone may be                                        | `resume_skipped`, `resume_repeated`, `concurrent_missed`, `resume_gone` |
 | watermark         | with `watermark` set, sync turns over the recording against a Loom held in memory: when every put of the second page's last document fails for a turn, the stored cursor stays at the first page's checkpoint, so the next turn resumes at the second page and holds every recorded document; a changed-since turn over `e1` then puts `boundary_edited`, the document edited at the newest second | `watermark`, `skew`                                                     |
 
 The expired-cursor step runs on fixtures that name the epoch, which a spec records once
@@ -174,6 +174,13 @@ names its path as `output`; it never logs it. It proves no word. CI runs the who
 against the model upstream the worker's tests use, with a baseline of the scenarios the
 model does not serve (`source_worker/tests/fixtures/mcp_suite_baseline.yml`): a scenario
 that fails and is not listed fails the job, and so does a listed one that passes.
+
+The live `listing` check reads an upstream that may be written while it runs: during or
+between the two walks a row may enter or leave the two pages, or be listed again at a
+new revision or time, as an edit moves a row to the head of a listing newest first. So a
+walk fails `duplicate_id` only for a row it lists twice unchanged, and the word fails
+`unstable_ids` only when the rows each walk lists once, unchanged between the walks,
+come in another order.
 
 **The digest binding.** The `conformance` block sits inside the spec and pins its
 fixtures by `fixtures_sha256`: the SHA-256 over the sorted lines
@@ -283,8 +290,13 @@ a last commit sent again after a failure reads the same copy. That write keeps t
 named in `qualify_turn`, and the source's next claim retires it again and drops the
 entry, so a retirement that fails, or a replica that stops before it runs, leaves no
 copy behind; a turn that ends with no last commit has its copy retired at that claim
-too. A probe that fails logs `source leak probe failed` with its case, under the query
-tag `source_leak_probe`.
+too. A claim whose retirement of the copy fails, or is kept back by holds that cannot
+be read or by a hold placed since the read, writes nothing, so the entry stays for the
+next claim. A retirement that fails refuses the claim. Holds that cannot be read, or a
+hold placed since the read, skip only that source, which a claim that starts no turn
+names in `attention` as `blocked` with `holds_unreadable`, and the worker's other
+sources go on. A probe that fails logs `source leak probe failed` with its case, under
+the query tag `source_leak_probe`.
 
 The claim records the canary in the sync state (`qualify_turn`), one write under the
 namespace's sources lease. A spec that runs no qualification sends no report, so while
@@ -299,9 +311,10 @@ either.
 
 A claim answered `none` lists, among its attention, each mirrored source whose
 `document_permissions` the probe failed, or that no probe has proven while the worker
-lists no `qualify_canary`, as `qualification_required`. A probe that read nothing is no
-failure here: the next run reads again. Its turns go on, each copy read through its own
-access list.
+lists no `qualify_canary`, as `qualification_required`. A push source is never among
+them: its owner sends each access list, and no probe reads one. A probe that read
+nothing is no failure here: the next run reads again. Its turns go on, each copy read
+through its own access list.
 
 ### Requalify
 

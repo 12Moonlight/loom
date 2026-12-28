@@ -55,6 +55,8 @@ def test_the_entity_extractor_leaves_a_held_row_without_a_failure(monkeypatch, e
         "memory_key": "k1",
         "memory_type": "semantic",
         "value": "User works with Alice at ClickHouse on the staging cluster.",
+        "label_set_id": 0,
+        "reach_removed": [],
     }
     applied: list[Any] = []
 
@@ -660,6 +662,9 @@ def test_a_bootstrap_slice_held_at_a_file_leaves_its_cursor(monkeypatch, error) 
         async def get_state(self, org: str, ns: str, key: str) -> str:
             return ""
 
+        async def get_states(self, org: str, ns: str, keys: list[str]) -> dict[str, str]:
+            return dict.fromkeys(keys, "")
+
         async def set_state(self, org: str, ns: str, key: str, value: str, **k: Any) -> None:
             self.state[key] = value
 
@@ -722,6 +727,12 @@ class _IngestRepo:
 
     async def name_candidates(self, *a: Any, **k: Any) -> dict[str, Any]:
         return {}
+
+    async def ingest_refusals(self, org: str, ns: str) -> dict[str, str]:
+        return {}
+
+    async def retire_ingest_refusals(self, org: str, ns: str, retired: dict[str, str]) -> None:
+        assert not retired
 
     def __getattr__(self, name: str) -> Any:
         if not name.startswith("live_") and name != "chunks_full_by_ids":
@@ -786,7 +797,7 @@ def test_a_held_reconcile_heal_records_no_reconcile(monkeypatch, error) -> None:
     _heal_through_the_real_ingest(monkeypatch, error)
 
     async def stale(*a: Any, **k: Any) -> Any:
-        return SimpleNamespace(stale=["a.py", "b.py"], stale_count=2)
+        return SimpleNamespace(stale=["a.py", "b.py"], stale_count=2, retired={})
 
     async def scope(*a: Any, **k: Any) -> None:
         return None

@@ -29,6 +29,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -475,6 +476,23 @@ def token_shadow_check(token: str, source: str, home: Path, env: dict[str, str])
     ]
 
 
+_HOOK_WRITERS = frozenset({"writer", "admin", "org_admin", "platform_admin"})
+_UNCONFIRMED = "unconfirmed"
+
+
+def _hook_role(row: dict[str, Any], claims: dict[str, Any], roles_read: bool) -> str | None:
+    """Match namespace.list_mine. A scoped or delegated token may hold less than its owner."""
+    if row.get("status") != "active":
+        return None
+    role = row.get("token_role")
+    if row.get("role") == "jwt" or claims.get("creator") or claims.get("ns_roles"):
+        if not roles_read:
+            return _UNCONFIRMED
+    elif role is None:
+        role = row.get("role")
+    return role if isinstance(role, str) else None
+
+
 def auth_check(
     base_url: str,
     token: str,
@@ -516,9 +534,12 @@ def auth_check(
         )
     if status != 200:
         return (name, WARN, f"namespace.list_mine answered HTTP {status}: {_detail(body)}"), []
-    rows = body.get("rows") if isinstance(body, dict) else None
-    rows = [r for r in rows or [] if isinstance(r, dict)]
-    roles = sorted({str(r.get("role")) for r in rows})
+    raw = body.get("rows") if isinstance(body, dict) else None
+    roles_read = isinstance(body, dict) and body.get("token_roles_read") is True
+    rows = [
+        {**r, "role": _hook_role(r, claims, roles_read)} for r in raw or [] if isinstance(r, dict)
+    ]
+    roles = sorted({str(r["role"]) for r in rows if r["role"]})
     org = _claim_name(claims.get("org") or "dev")
     return (
         name,
@@ -542,6 +563,12 @@ def reads_check(
     name = "client:reads"
     if not token or not auth_ok:
         return (name, WARN, "skipped: check auth first")
+    if any(row.get("role") == _UNCONFIRMED for row in rows):
+        return (
+            name,
+            WARN,
+            "the server could not confirm every token role. Retry to check what the token reads.",
+        )
     memory = sorted(str(r.get("namespace")) for r in rows if r.get("kind") not in {"code"})
     code_rows = [r for r in rows if r.get("kind") == "code"]
     parts = [f"{len(memory)} namespace(s): {', '.join(memory) or '-'}"]
@@ -591,9 +618,9 @@ def namespace_check(namespace: str, rows: list[dict[str, Any]], token: str, auth
     shown = quoted_name(namespace)
     if not token or not auth_ok:
         return (name, WARN, f"skipped: hooks would write to {shown}; check auth first")
-    mine = {str(r.get("namespace")): str(r.get("role")) for r in rows}
+    mine = {str(r.get("namespace")): r.get("role") for r in rows}
     role = mine.get(namespace)
-    if role in {"writer", "admin", "jwt", "org_admin", "platform_admin"}:
+    if role in _HOOK_WRITERS:
         return (name, PASS, f"hooks write to {shown} as {role}")
     if role == "viewer":
         return (
@@ -603,13 +630,25 @@ def namespace_check(namespace: str, rows: list[dict[str, Any]], token: str, auth
             "observe.record needs writer. "
             "Fix: mint a writer token, or set LOOM_NAMESPACE to one you can write.",
         )
-    return (
-        name,
-        FAIL,
-        f"hooks write to {shown} but the token has no grant there "
-        f"(it has {sorted(mine) or 'none'}). Fix: set LOOM_NAMESPACE / `namespace` in "
-        "~/.loom/config.json to one of those, or join it in the dashboard.",
+    if role == _UNCONFIRMED:
+        return (
+            name,
+            FAIL,
+            f"could not confirm writer access to {shown}. Retry the check before recording.",
+        )
+    writers = sorted(
+        str(r["namespace"])
+        for r in rows
+        if r.get("role") in _HOOK_WRITERS
+        and r.get("namespace")
+        and (r.get("kind") or "memory") == "memory"
     )
+    fix = (
+        f"Set LOOM_NAMESPACE or `namespace` in ~/.loom/config.json to one of {writers}."
+        if writers
+        else "Join with writer access or use a token with writer access."
+    )
+    return (name, FAIL, f"hooks write to {shown} but the token has no active grant there. {fix}")
 
 
 def recording_check(
@@ -2022,6 +2061,157 @@ def flush_check(tmp: Path, now: float) -> Check:
     )
 
 
+SESSION_STATE = Path(".loom") / "session-protection" / "v1"
+# A session root's directory name (`ROOT_ID` in lib/session-protection.mjs).
+_SESSION_ROOT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_RWX = os.R_OK | os.W_OK | os.X_OK
+# The keys of an alias and of a root's `root.json`, each at version 1 (`readAlias`, `location`).
+_ALIAS_KEYS = frozenset({"version", "identity", "root"})
+_ROOT_KEYS = frozenset({"version", "id"})
+
+
+def _session_state_entries(state: Path) -> Iterator[tuple[Path, bool, int]]:
+    """What the hooks read of the state, each with whether it is a directory and the
+    access they need, every directory before what it holds: `v1`, its aliases, then each
+    root with its `state` and `root.json`. Lists a directory only once it was yielded."""
+    yield state, True, _RWX
+    names = sorted(os.listdir(state))
+    if "aliases" in names:
+        aliases = state / "aliases"
+        yield aliases, True, _RWX
+        for name in sorted(os.listdir(aliases)):
+            yield aliases / name, False, os.R_OK
+    for name in names:
+        if _SESSION_ROOT.fullmatch(name):
+            yield state / name, True, _RWX
+            yield state / name / "state", False, os.R_OK | os.W_OK
+            yield state / name / "root.json", False, os.R_OK
+
+
+def _session_state_fault(path: Path, *, directory: bool, access: int) -> tuple[str, Path | None]:
+    """Why the hooks read `path` as damaged state, as `privateDirectory`, `privateText`
+    and `readPrivateFile` check it, with what to delete, once no session it serves will
+    be resumed or forked, where no mode or owner brings it back: an entry of the wrong
+    type (a symbolic link, or a file where a directory belongs), or the root of a `state`
+    or `root.json` that is of the wrong type or not there, as a start stopped between
+    making the root and its files leaves it. ('', None) when they read it."""
+    # What a delete fixes: the entry, or for a root's `state` or `root.json`, the root.
+    owner = path.parent if _SESSION_ROOT.fullmatch(path.parent.name) else path
+    try:
+        st = path.lstat()
+    except OSError as e:
+        unfinished = isinstance(e, FileNotFoundError) and owner != path
+        return f"{tilde(path)} cannot be read ({e.strerror})", owner if unfinished else None
+    if not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)):
+        return f"{tilde(path)} is not a {'directory' if directory else 'regular file'}", owner
+    if st.st_uid != os.getuid():
+        return f"{tilde(path)} belongs to another user", None
+    if st.st_mode & 0o077:
+        return f"{tilde(path)} has mode {stat.S_IMODE(st.st_mode):o}", None
+    if not directory and st.st_nlink != 1:
+        return f"{tilde(path)} has other hard links", None
+    if not os.access(path, access):
+        return f"{tilde(path)} is not {'writable' if access & os.W_OK else 'readable'} by you", None
+    return "", None
+
+
+def _session_record(path: Path, keys: frozenset[str]) -> dict[str, Any] | None:
+    """`path` parsed as the hooks parse a record: a JSON object of exactly `keys` at
+    version 1, else None."""
+    try:
+        record = json.loads(path.read_bytes().decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or record.keys() != keys:
+        return None
+    version = record["version"]
+    return record if version == 1 and not isinstance(version, bool) else None
+
+
+def _session_record_fault(state: Path, path: Path) -> tuple[str, Path | None]:
+    """Why the hooks read an alias or a root's `root.json` as damaged, as `readAlias` and
+    `location` parse it, with what to delete once no session it serves will be resumed or
+    forked: the alias, or the root's directory. An alias names its own key (its file
+    name) and a root that is there; a `root.json` its root's id (the directory's name).
+    ('', None) for any other entry and for a record they read."""
+    if path.parent == state / "aliases":
+        alias = _session_record(path, _ALIAS_KEYS)
+        root = alias["root"] if alias else None
+        if (
+            not alias
+            or alias["identity"] != path.name.removesuffix(".json")
+            or not isinstance(root, str)
+            or not _SESSION_ROOT.fullmatch(root)
+        ):
+            return f"{tilde(path)} is not an alias the hooks can read", path
+        if not (state / root).is_dir():
+            return f"{tilde(path)} names a root that is not there", path
+    elif path.name == "root.json":
+        manifest = _session_record(path, _ROOT_KEYS)
+        if not manifest or manifest["id"] != path.parent.name:
+            return f"{tilde(path)} is not a root record the hooks can read", path.parent
+    return "", None
+
+
+def session_state_check(home: Path) -> Check:
+    """The plugins' session rule state (`lib/session-protection.mjs`): the hooks keep it
+    only in directories and files private to the user, and a session whose state they
+    cannot keep or read is held, with no primer, recall or capture. Names the first entry
+    they would read as damaged; where none is made yet, the nearest directory that is must
+    take the ones the first session makes. None is kept on Windows."""
+    name = "client:session-state"
+    state = home / SESSION_STATE
+    if WINDOWS:
+        return (name, PASS, "not kept on Windows")
+    cost = (
+        "the Loom plugin keeps nothing automatically from a session whose state it cannot "
+        "keep or read, so such sessions get no primer, recall or capture."
+    )
+    if not os.path.lexists(state):
+        ancestor = state.parent
+        while not os.path.lexists(ancestor):
+            ancestor = ancestor.parent
+        # The hooks make the rest with one recursive mkdir, which needs only this one writable.
+        if ancestor.is_dir() and os.access(ancestor, os.W_OK | os.X_OK):
+            return (name, PASS, f"{tilde(state)} is not made yet; the first session makes it")
+        return (
+            name,
+            FAIL,
+            f"{tilde(state)} cannot be made: {tilde(ancestor)} is not a directory you can "
+            f"write in, and {cost} Fix: make {tilde(ancestor)} a directory of yours that you "
+            "can write in.",
+        )
+    fault = ""
+    damaged: Path | None = None
+    try:
+        for path, directory, access in _session_state_entries(state):
+            fault, damaged = _session_state_fault(path, directory=directory, access=access)
+            if not fault:
+                fault, damaged = _session_record_fault(state, path)
+            if fault:
+                break
+    except OSError as e:
+        fault = f"{tilde(Path(e.filename or state))} cannot be read ({e.strerror})"
+    if fault and damaged:
+        # A session with no alias reads unflagged, so the delete unflags those it served.
+        return (
+            name,
+            FAIL,
+            f"{fault}: {cost} Fix: delete {tilde(damaged)} only once no session it serves will "
+            "be resumed or forked again, since such a session then starts unflagged and its "
+            "hooks may send per-item content it saw.",
+        )
+    if fault:
+        return (
+            name,
+            FAIL,
+            f"{fault}: {cost} Fix: {tilde(state)} and each directory in it must be yours, "
+            "writable and private (`chmod 700`), and each file in them yours and private "
+            "(`chmod 600`).",
+        )
+    return (name, PASS, f"{tilde(state)} is private to you")
+
+
 # ---- the code hook ---------------------------------------------------------------------
 
 # not a setting: above bin/loom-code-check.mjs's own 6 s bound, so its lines arrive
@@ -2240,7 +2430,7 @@ def client_checks(
     """Every client-side line, in reading order: server and the warnings it
     reports, token, auth, namespace, the two clients' wiring, the hooks' Node,
     each client's code hook and what it does in the current checkout, stranded
-    captures, the native memory beside Loom."""
+    captures, the session rule's state, the native memory beside Loom."""
     home = home or Path.home()
     env = dict(os.environ if env is None else env)
     tmp = tmp or Path(env.get("TMPDIR") or "/tmp")
@@ -2291,7 +2481,8 @@ def client_checks(
     else:
         checks.append(namespace_check(target, rows, token, auth[1] == PASS))
         checks.append(recording_check(base_url, token, claims, target, post_json, auth[1] == PASS))
-        checks.append(reads_check(base_url, token, claims, rows, post_json, auth[1] == PASS))
+        readable = [row for row in rows if row.get("role")]
+        checks.append(reads_check(base_url, token, claims, readable, post_json, auth[1] == PASS))
         if auth[1] == PASS:
             org = str(claims.get("org") or "dev")
             switch = capture_review_switch(home, env)
@@ -2317,6 +2508,7 @@ def client_checks(
     cwd = Path(env.get("PWD") or os.getcwd())
     checks.extend(code_hook_checks(home, env, cwd, project, carried, unstarted))
     checks.append(flush_check(tmp, now))
+    checks.append(session_state_check(home))
     from server.cli.native_memory import native_memory_checks  # it imports this module
 
     checks.extend(native_memory_checks(home, env, project))

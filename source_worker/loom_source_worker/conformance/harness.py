@@ -26,7 +26,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol
 
-from ..sync_types import IdentityReader, ReaderError, SourceReader
+from ..sync_types import IdentityReader, ReaderError, SourceReader, StepSpent
 from . import criteria
 from .fake_upstream import Faults, FixtureMiss, Recorded
 from .fixtures import FixtureRefused, FixtureSet, load_fixtures
@@ -130,6 +130,10 @@ class CapabilityResult:
         """Whether every claimed word is proven."""
         return all(r.outcome == "proven" for r in self.results if r.outcome != "not_claimed")
 
+    def proves(self, word: Word) -> bool:
+        """Whether the report proves `word`."""
+        return any(r.word == word and r.outcome == "proven" for r in self.results)
+
     def link_pattern(self) -> CheckResult | None:
         """The check of the spec's link pattern; None for a spec that declares none."""
         return next((c for c in self.checks if c.name == "link_pattern"), None)
@@ -218,12 +222,14 @@ async def _judged(
 
 async def _checked(check: criteria.Check, bench: criteria.Bench) -> str:
     """The check's failed rule, '' when it holds; a request the fixtures did not record
-    fails it whatever the reader made of the miss."""
+    fails it whatever the reader made of the miss. A request the reader's pace would
+    start only past its deadline (`StepSpent`) fails it `deadline` as the deadline does:
+    the check ran out of time, and the upstream was not asked."""
     missed = bench.fixtures.misses()
     try:
         async with asyncio.timeout_at(bench.deadline):
             reason = await check(bench)
-    except TimeoutError:
+    except (TimeoutError, StepSpent):
         reason = "deadline"
     except FixtureMiss:
         reason = "fixture_miss"
